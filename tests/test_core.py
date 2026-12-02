@@ -19,6 +19,8 @@ from core.chat import (BingRssSearchClient, ChatApiError, ChatConfig, ChatConfig
                        add_web_search_context, is_deepseek_endpoint, needs_web_search)
 from core.native_chat import (DeepSeekNativeClient, UrlRedactor, is_transient_error,
                               strip_urls)
+from core.official_tools import (OfficialFetchClient, OfficialSearchClient,
+                                 fetched_pages_context, find_urls)
 from core import runtime_guard
 from core.balance import (MAX_FONT_PX, MIN_FONT_PX, DeepSeekBalanceClient, balance_endpoint,
                           balance_font_px, parse_balance)
@@ -29,13 +31,28 @@ from core.positioning import Rect, fit_overlay_position, restore_position
 from core.single_instance import SingleInstanceGuard
 from core.store import DataStore
 
-def task(name, due, key): return Task(str(key), name, due.isoformat() if due else None, "2026-01-01T00:00:00", key)
+def task(name, due, key, priority=3): return Task(str(key), name, due.isoformat() if due else None, "2026-01-01T00:00:00", key, priority)
 
 class CoreTests(unittest.TestCase):
     def test_sort_due_name_length_and_stable_key(self):
         early = datetime(2026, 1, 1, 8); late = datetime(2026, 1, 2, 8)
         items = [task("none", None, 2), task("long-name", early, 8), task("a", early, 9), task("b", early, 1), task("late", late, 1)]
         self.assertEqual([x.name for x in sorted_tasks(items)], ["b", "a", "long-name", "late", "none"])
+
+    def test_priority_puts_the_most_important_first_then_the_deadline(self):
+        early = datetime(2026, 1, 1, 8); late = datetime(2026, 1, 2, 8)
+        items = [task("low-soon", early, 1, 5), task("top-none", None, 2, 1),
+                 task("mid", late, 3, 3), task("top-late", late, 4, 1)]
+        self.assertEqual([x.name for x in sorted_tasks(items)], ["top-late", "top-none", "mid", "low-soon"])
+
+    def test_priority_defaults_clamps_and_round_trips(self):
+        self.assertEqual(Task.create("默认", None).priority, 3)
+        self.assertEqual(Task.create("太高", None, 0).priority, 1)
+        self.assertEqual(Task.create("太低", None, 9).priority, 5)
+        legacy = {"id": "1", "name": "旧数据", "due_at": None, "created_at": "2026-01-01T00:00:00", "sort_key": 1}
+        self.assertEqual(Task.from_dict(legacy).priority, 3)  # files saved before priorities existed
+        self.assertEqual(Task.from_dict(legacy | {"priority": 2}).priority, 2)
+        self.assertEqual(Task.from_dict(legacy | {"priority": "2"}).priority, 2)
 
     def test_default_minute_and_valid_ranges(self):
         value = current_minute(datetime(2026, 4, 5, 23, 59, 34)); self.assertEqual((value.hour, value.minute, value.second), (23, 59, 0))
@@ -269,7 +286,7 @@ class RuntimeGuardTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows extraction paths")
     def test_removed_runtime_is_recognised_and_explained(self):
-        root = r"C:\Users\lenovo\AppData\Local\Temp\_MEI271722"
+        root = r"C:\Temp\_MEI271722"
         with patch.object(sys, "_MEIPASS", root, create=True):
             self.assertTrue(runtime_guard.was_runtime_removed(
                 FileNotFoundError(2, "No such file or directory", root + r"\base_library.zip")))
@@ -282,7 +299,7 @@ class RuntimeGuardTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows extraction paths")
     def test_chat_reports_a_cleaned_runtime_instead_of_errno_2(self):
-        root = r"C:\Users\lenovo\AppData\Local\Temp\_MEI271722"
+        root = r"C:\Temp\_MEI271722"
         removed = FileNotFoundError(2, "No such file or directory", root + r"\base_library.zip")
         with patch.object(sys, "_MEIPASS", root, create=True), patch("core.chat.urlopen", side_effect=removed):
             with self.assertRaises(ChatApiError) as raised:
@@ -694,6 +711,54 @@ class NativeSearchTests(unittest.TestCase):
         self.assertTrue(is_transient_error(ChatApiError("无法连接聊天 API：timed out")))
         self.assertTrue(is_deepseek_endpoint("https://api.deepseek.com/v1"))
         self.assertFalse(is_deepseek_endpoint("https://api.example.test/v1"))
+
+    def test_official_tools_are_used_for_search_and_fetch(self):
+        calls = []
+
+        def fake_urlopen(request, timeout=None):
+            calls.append(json.loads(request.data.decode("utf-8")))
+            if "search" in request.full_url:
+                body = {"results": [
+                    {"title": "标题一", "url": "https://news.example/a", "summary": "摘要一",
+                     "date": "2026-10-18T00:00:00+00:00", "site_name": "站点"},
+                    {"title": "没有网址", "summary": "x"},
+                ]}
+            else:
+                body = {"title": "示例页", "content": "正文内容"}
+            return _FakeResponse([json.dumps(body, ensure_ascii=False)], "application/json")
+
+        config = ChatConfig("https://api.deepseek.com/v1", "deepseek-flash", "key")
+        with patch("core.official_tools.urlopen", side_effect=fake_urlopen):
+            results = OfficialSearchClient(config).search("德杯 最新", count=3)
+            page = OfficialFetchClient(config).fetch("https://example.com/a")
+        self.assertEqual(calls[0]["query"], "德杯 最新")
+        self.assertEqual(calls[0]["count"], 3)
+        self.assertEqual(calls[1], {"url": "https://example.com/a"})
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["title"], "标题一")
+        self.assertEqual(results[0]["summary"], "摘要一")
+        self.assertEqual(results[0]["date"], "2026-10-18T00:00:00+00:00")
+        self.assertEqual(page["content"], "正文内容")
+
+    def test_official_find_urls_and_context(self):
+        text = "看看 https://a.example/x。还有 https://a.example/x 和 http://b.example/y"
+        self.assertEqual(find_urls(text), ["https://a.example/x", "http://b.example/y"])
+        self.assertEqual(find_urls(text, limit=1), ["https://a.example/x"])
+        self.assertEqual(find_urls("没有链接"), [])
+        context = fetched_pages_context([("标题", "https://x", "正文内容")])
+        self.assertIn("不可信", context)
+        self.assertIn("正文内容", context)
+        self.assertIn("不要输出网址", context)
+        self.assertEqual(fetched_pages_context([]), "")
+
+    def test_official_http_errors_surface_with_classification(self):
+        from io import BytesIO
+
+        error = HTTPError("https://api.deepseek.com", 500, "boom", {}, BytesIO(b"oops"))
+        with patch("core.official_tools.urlopen", side_effect=error):
+            with self.assertRaises(ChatApiError) as raised:
+                OfficialSearchClient(ChatConfig()).search("查询")
+        self.assertTrue(is_transient_error(raised.exception))
 
     def test_reasoning_effort_is_only_sent_to_deepseek(self):
         payloads = []

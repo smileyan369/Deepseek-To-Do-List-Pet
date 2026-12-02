@@ -1,21 +1,94 @@
 from __future__ import annotations
 
+import base64
 import ctypes
 import sys
 import threading
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, QTimer, Signal, QObject
-from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QKeyEvent, QPainter, QPainterPath, QPen, QTextCursor
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QPoint, QRectF, Qt, QTimer, Signal, QObject
+from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QImage, QImageReader, QKeyEvent, QPainter, QPainterPath, QPen, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QTextEdit, QVBoxLayout, QWidget,
+    QCheckBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMenu, QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from core.chat import ChatApiError, ChatConfig, OpenAICompatibleClient, WebSearchClient, add_search_failure_context, add_web_search_context, is_current_time_query, is_deepseek_endpoint, needs_web_search
 from core.diagnostics import log_line
 from core.native_chat import DeepSeekNativeClient, UrlRedactor, is_transient_error, strip_urls
+from core.official_tools import OfficialFetchClient, OfficialSearchClient, fetched_pages_context, find_urls
 from core.positioning import Rect, fit_overlay_position
+
+
+# Image attachments: DeepSeek's vision reads PNG fine; keep one request small.
+MAX_ATTACHED_IMAGES = 4
+IMAGE_MAX_EDGE = 1600
+IMAGE_MAX_BYTES = 3_500_000
+
+
+def _encode_image(image: QImage) -> bytes | None:
+    """PNG bytes for one attachment, downscaled so a request stays reasonable.
+
+    Screenshots arrive as lossless PNG (text stays readable); if even the
+    downscaled PNG is too large the image is scaled further rather than
+    switching formats, so alpha and sharpness survive.
+    """
+    if image is None or image.isNull():
+        return None
+    scaled = QImage(image)
+    data = b""
+    for _ in range(4):
+        if max(scaled.width(), scaled.height()) > IMAGE_MAX_EDGE:
+            scaled = scaled.scaled(IMAGE_MAX_EDGE, IMAGE_MAX_EDGE, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        scaled.save(buffer, "PNG")
+        data = bytes(buffer.data())
+        buffer.close()
+        if len(data) <= IMAGE_MAX_BYTES:
+            return data
+        scaled = scaled.scaled(max(1, int(scaled.width() * 0.72)), max(1, int(scaled.height() * 0.72)),
+                               Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    return data if len(data) <= IMAGE_MAX_BYTES else None
+
+
+def _attach_images(messages: list[dict], images: list[bytes], anchor: str) -> list[dict]:
+    """Give the last user turn its image blocks ahead of the text.
+
+    Images ride along with this request only — they are never written into the
+    persisted chat history (that stores a text placeholder instead).
+    """
+    if not images or not messages:
+        return messages
+    last = dict(messages[-1])
+    text = str(last.get("content") or "")
+    if anchor == "anthropic":
+        blocks = [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                               "data": base64.b64encode(data).decode("ascii")}}
+                  for data in images]
+    else:
+        blocks = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,"
+                                                              + base64.b64encode(data).decode("ascii")}}
+                  for data in images]
+    if text:
+        blocks.append({"type": "text", "text": text})
+    last["content"] = blocks
+    return messages[:-1] + [last]
+
+
+def _read_image_file(path: str) -> QImage:
+    """Read an image file with EXIF auto-rotation so phone photos arrive upright."""
+    try:
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        return reader.read()
+    except Exception:
+        return QImage(path)
+
+
+def _model_can_see_images(model: str) -> bool:
+    """deepseek-v4-pro silently ignores image blocks; only flash is vision-capable."""
+    return "v4-pro" not in (model or "").lower()
 
 
 PANEL_STYLE = """
@@ -71,9 +144,9 @@ class ApiConfigDialog(QDialog):
         self.api_key = QLineEdit(config.api_key); self.api_key.setEchoMode(QLineEdit.Password); self.api_key.setPlaceholderText("API Key")
         form.addRow("接口地址", self.base_url); form.addRow("模型", self.model); form.addRow("API Key", self.api_key)
         self.search_api_key = QLineEdit(config.search_api_key); self.search_api_key.setEchoMode(QLineEdit.Password)
-        self.search_api_key.setPlaceholderText("Tavily Key（可选，免费额度）")
-        form.addRow("Tavily 搜索 Key（可选）", self.search_api_key)
-        self.web_search = QCheckBox("允许按需联网搜索网页资料"); self.web_search.setChecked(config.web_search)
+        self.search_api_key.setPlaceholderText("仅当接口不是 DeepSeek 时才需要")
+        form.addRow("Tavily 搜索 Key（非 DeepSeek 配置用）", self.search_api_key)
+        self.web_search = QCheckBox("允许按需联网搜索与抓取网页（DeepSeek 走官方接口）"); self.web_search.setChecked(config.web_search)
         hint = QLabel("没有 Tavily Key 时自动使用免费公共搜索源")
         hint.setStyleSheet("color:#5d7690;font-size:11px;")
         buttons = QHBoxLayout(); buttons.addStretch()
@@ -99,17 +172,27 @@ class ApiConfigDialog(QDialog):
 
 
 class ChatInputPanel(QWidget):
-    send_requested = Signal(str)
+    send_requested = Signal(str, list)
     close_requested = Signal()
     activity = Signal()
     deactivated = Signal()
+    height_changed = Signal()
 
     def __init__(self):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground); self.setFixedSize(420, 78)
-        outer = QHBoxLayout(self); outer.setContentsMargins(7, 7, 7, 7)
+        self._images: list[bytes] = []
+        outer = QVBoxLayout(self); outer.setContentsMargins(7, 2, 7, 7); outer.setSpacing(3)
+        self.thumb_row = QWidget(); self.thumb_layout = QHBoxLayout(self.thumb_row)
+        self.thumb_layout.setContentsMargins(4, 0, 4, 0); self.thumb_layout.setSpacing(6)
+        self.thumb_layout.addStretch(1); self.thumb_row.setVisible(False)
+        outer.addWidget(self.thumb_row)
         panel = QWidget(); panel.setObjectName("panel"); panel.setStyleSheet(PANEL_STYLE)
         layout = QHBoxLayout(panel); layout.setContentsMargins(9, 6, 9, 6); layout.setSpacing(7)
+        self.attach = QPushButton("＋图"); self.attach.setToolTip("添加图片：可点这里选、Ctrl+V 粘贴、或把图片拖进输入框\n图片会上传给 DeepSeek 用于识别")
+        self.attach.setFixedSize(36, 54)
+        self.attach.setStyleSheet("QPushButton{background:white;border:1px solid #b8d8e8;border-radius:4px;color:#2f6d8c;font-size:12px;padding:0;} QPushButton:hover{background:#eaf6fc;} QPushButton:disabled{color:#9db8c8;}")
+        self.attach.clicked.connect(self._pick_images)
         self.input = ChatTextInput(); self.input.setPlaceholderText("和她聊点什么...  Enter 发送 · Shift+Enter 换行 · Esc 退出")
         self.input.setAttribute(Qt.WA_InputMethodEnabled, True); self.input.setInputMethodHints(Qt.ImhNone)
         self.input.setFixedHeight(54)
@@ -117,10 +200,82 @@ class ChatInputPanel(QWidget):
         self.send = QPushButton("×"); self.send.setObjectName("closeChat"); self.send.setToolTip("退出聊天")
         self.send.setAccessibleName("退出聊天"); self.send.setFixedSize(54, 54); self.send.clicked.connect(self.close_requested)
         self.input.submit_requested.connect(self._send); self.input.escape_requested.connect(self.close_requested)
-        layout.addWidget(self.input, 1); layout.addWidget(self.send); outer.addWidget(panel)
+        self.input.image_pasted.connect(self._add_image)
+        layout.addWidget(self.attach); layout.addWidget(self.input, 1); layout.addWidget(self.send)
+        outer.addWidget(panel)
+
+    # ---- 图片附件 ----
+
+    def images(self) -> list[bytes]:
+        return list(self._images)
+
+    def _pick_images(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择图片", "",
+                                                "图片 (*.png *.jpg *.jpeg *.webp *.bmp *.gif)")
+        for path in paths:
+            self._add_image(_read_image_file(path))
+
+    def restore(self, text: str, images: list[bytes]):
+        """Put a rejected send back into the input so nothing the user typed is lost."""
+        self.input.setPlainText(text)
+        self._images = list(images)
+        self._refresh_thumbs()
+
+    def _add_image(self, image: QImage):
+        if len(self._images) >= MAX_ATTACHED_IMAGES:
+            self._flash_placeholder(f"一次最多带 {MAX_ATTACHED_IMAGES} 张图片")
+            return
+        data = _encode_image(image)
+        if data is None:
+            self._flash_placeholder("这张图片无法读取")
+            return
+        self._images.append(data)
+        self._refresh_thumbs()
+        self.activity.emit()
+
+    def _remove_image(self, index: int):
+        if 0 <= index < len(self._images):
+            del self._images[index]
+            self._refresh_thumbs()
+
+    def _refresh_thumbs(self):
+        while self.thumb_layout.count():
+            item = self.thumb_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        for index, data in enumerate(self._images):
+            self.thumb_layout.addWidget(self._make_thumb(index, data))
+        self.thumb_layout.addStretch(1)
+        has_images = bool(self._images)
+        self.thumb_row.setVisible(has_images)
+        self.setFixedSize(420, 78 + (56 if has_images else 0))
+        self.height_changed.emit()
+
+    def _make_thumb(self, index: int, data: bytes) -> QWidget:
+        frame = QFrame(); frame.setFixedSize(50, 50)
+        frame.setStyleSheet("QFrame{background:#eaf6fc;border:1px solid #b8d8e8;border-radius:5px;}")
+        label = QLabel(frame)
+        pixmap = QPixmap()
+        if pixmap.loadFromData(data):
+            label.setPixmap(pixmap.scaled(44, 44, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        label.setAlignment(Qt.AlignCenter); label.setGeometry(3, 3, 44, 44)
+        remove = QPushButton("×", frame); remove.setFixedSize(16, 16)
+        remove.setStyleSheet("QPushButton{border:none;background:transparent;color:#3f7893;font-size:12px;padding:0;} QPushButton:hover{color:#e05c5c;}")
+        remove.move(34, -2); remove.raise_()
+        remove.clicked.connect(lambda _checked=False, i=index: self._remove_image(i))
+        return frame
+
+    def _flash_placeholder(self, message: str):
+        self.input.setPlaceholderText(message)
+        QTimer.singleShot(2200, lambda: self.input.setPlaceholderText("和她聊点什么...  Enter 发送 · Shift+Enter 换行 · Esc 退出"))
 
     def open_panel(self):
         self.show(); self.raise_(); QTimer.singleShot(0, self._focus_input)
+
+    def focus_input(self):
+        """Give typing back to the chat box (used after selecting an answer)."""
+        self._focus_input()
 
     def _focus_input(self):
         self.activateWindow()
@@ -132,18 +287,23 @@ class ChatInputPanel(QWidget):
 
     def _send(self):
         value = self.input.toPlainText().strip()
-        if value and self.input.isEnabled():
-            self.input.clear(); self.send_requested.emit(value)
+        if not self.input.isEnabled() or (not value and not self._images):
+            return
+        images = list(self._images)
+        self.input.clear(); self._images = []; self._refresh_thumbs()
+        self.send_requested.emit(value, images)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
             self.close_requested.emit(); event.accept(); return
         super().keyPressEvent(event)
 
-    def set_busy(self, busy: bool):
+    def set_busy(self, busy: bool, refocus: bool = True):
         self.input.setDisabled(busy)
+        self.attach.setDisabled(busy)
         self.send.setDisabled(False)
-        if not busy and self.isVisible():
+        # Do not pull focus back while the reader is selecting the answer.
+        if not busy and self.isVisible() and refocus:
             QTimer.singleShot(0, self._focus_input)
 
     def enterEvent(self, event):
@@ -156,12 +316,71 @@ class ChatInputPanel(QWidget):
 class ChatTextInput(QTextEdit):
     submit_requested = Signal()
     escape_requested = Signal()
+    image_pasted = Signal(QImage)
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() == Qt.Key_Escape:
             self.escape_requested.emit(); event.accept(); return
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (event.modifiers() & Qt.ShiftModifier):
             self.submit_requested.emit(); event.accept(); return
+        super().keyPressEvent(event)
+
+    def _image_from_mime(self, source) -> QImage | None:
+        """An image carried by a paste/drop: a bitmap, or copied image files."""
+        try:
+            if source.hasImage():
+                image = QImage(source.imageData())
+                if not image.isNull():
+                    return image
+            if source.hasUrls():
+                for url in source.urls():
+                    if url.isLocalFile():
+                        image = _read_image_file(url.toLocalFile())
+                        if not image.isNull():
+                            return image
+        except Exception:
+            pass
+        return None
+
+    def insertFromMimeData(self, source):
+        """Ctrl+V of an image (bitmap or a copied file) becomes an attachment."""
+        image = self._image_from_mime(source)
+        if image is not None:
+            self.image_pasted.emit(image)
+            return
+        super().insertFromMimeData(source)
+
+    def dragEnterEvent(self, event):
+        if self._image_from_mime(event.mimeData()) is not None:
+            event.acceptProposedAction(); return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if self._image_from_mime(event.mimeData()) is not None:
+            event.acceptProposedAction(); return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        image = self._image_from_mime(event.mimeData())
+        if image is not None:
+            self.image_pasted.emit(image)
+            event.acceptProposedAction(); return
+        super().dropEvent(event)
+
+
+class BubbleTextEdit(QTextEdit):
+    """Read-only answer body that behaves like ordinary text: click, select, copy."""
+
+    clicked = Signal()
+    escape_pressed = Signal()
+
+    def mousePressEvent(self, event):
+        self.clicked.emit()
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.escape_pressed.emit(); event.accept(); return
         super().keyPressEvent(event)
 
 
@@ -171,16 +390,29 @@ class SpeechBubble(QWidget):
     The reveal chases the backlog instead of one char per tick: the old 38ms/char
     (about 26 chars per second) made a 300-char answer take 11 extra seconds after
     the API had already finished sending it.
+
+    The window deliberately does not steal focus when it appears, but a click on
+    the answer hands it keyboard focus so Ctrl+A / Ctrl+C work on the reply.
     """
+
     REVEAL_INTERVAL_MS = 24
     FRACTION_PER_TICK = 0.34
     MAX_CHARS_PER_TICK = 240
 
+    escape_pressed = Signal()
+
     def __init__(self):
-        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground); self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.anchor = QPoint(); self.pending = ""; self.full_text = ""
-        self.text = QTextEdit(self); self.text.setReadOnly(True); self.text.setFrameStyle(0)
+        self.text = BubbleTextEdit(self); self.text.setReadOnly(True); self.text.setFrameStyle(0)
+        self.text.setFocusPolicy(Qt.StrongFocus)
+        self.text.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        self.text.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.text.setToolTip("可以选中文字后按 Ctrl+C 复制")
+        self.text.clicked.connect(self._take_focus)
+        self.text.customContextMenuRequested.connect(self._show_text_menu)
+        self.text.escape_pressed.connect(self.escape_pressed)
         self.text.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded); self.text.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.text.setStyleSheet("QTextEdit{background:transparent;color:#132a56;border:none;font-size:13px;} QScrollBar:vertical{width:7px;background:transparent;margin:5px 1px 5px 0;} QScrollBar::handle:vertical{background:#7bcce7;border-radius:3px;min-height:22px;} QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0px;}")
         # Answers arrive as Markdown; render it, with modest heading sizes so a
@@ -205,6 +437,41 @@ class SpeechBubble(QWidget):
     def finalize(self):
         """Keep the completed reply in the scrollable text area."""
         self.text.ensureCursorVisible()
+
+    def _take_focus(self):
+        """A click on the answer means the reader wants to select or copy it."""
+        self._flush()
+        self.activateWindow()
+        handle = self.windowHandle()
+        if handle is not None:
+            handle.requestActivate()
+        self.text.setFocus(Qt.MouseFocusReason)
+
+    def _flush(self):
+        """Finish the reveal at once so the text under the pointer stops changing."""
+        if not self.pending:
+            return
+        self.reveal_timer.stop()
+        self.full_text += self.pending; self.pending = ""
+        self.text.setMarkdown(self.full_text)
+        self.text.moveCursor(QTextCursor.End)
+        self._resize_and_anchor()
+
+    def _show_text_menu(self, position):
+        menu = QMenu(self.text)
+        has_selection = self.text.textCursor().hasSelection()
+        copy = menu.addAction("复制")
+        copy.setShortcut("Ctrl+C"); copy.setEnabled(has_selection)
+        copy_all = menu.addAction("复制全部")
+        menu.addSeparator()
+        select_all = menu.addAction("全选")
+        chosen = menu.exec(self.text.mapToGlobal(position))
+        if chosen is copy:
+            self.text.copy()
+        elif chosen is copy_all:
+            QGuiApplication.clipboard().setText(self.text.toPlainText())
+        elif chosen is select_all:
+            self.text.selectAll(); self.text.setFocus(Qt.OtherFocusReason)
 
     def _drain(self):
         if not self.pending:
@@ -276,10 +543,10 @@ class ChatRunner(QObject):
     finished = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, config: ChatConfig, messages: list[dict], client=None, search_client=None, native_client=None):
+    def __init__(self, config: ChatConfig, messages: list[dict], client=None, search_client=None, native_client=None, images=None):
         super().__init__(); self.config = config; self.messages = messages
         self.client = client or OpenAICompatibleClient(); self.search_client = search_client or WebSearchClient(config.search_api_key)
-        self.native_client = native_client; self.cancelled = False
+        self.native_client = native_client; self.images = list(images or []); self.cancelled = False
 
     def cancel(self):
         self.cancelled = True
@@ -295,6 +562,24 @@ class ChatRunner(QObject):
             if is_current_time_query(query):
                 now = datetime.now().astimezone().strftime("%Y年%m月%d日 %H:%M（本机本地时间）")
                 messages = messages[:-1] + [{"role": "system", "content": f"当前本机时间是：{now}。请直接用这个时间回答，不要联网搜索。"}, messages[-1]]
+            if (self.config.web_search and self.config.api_key.strip()
+                    and is_deepseek_endpoint(self.config.base_url)):
+                # The user pasted a link: read it with DeepSeek's official fetch
+                # tool instead of any local scraper.
+                urls = find_urls(query)
+                if urls:
+                    pages: list[tuple[str, str, str]] = []
+                    try:
+                        fetcher = OfficialFetchClient(self.config)
+                        for url in urls:
+                            page = fetcher.fetch(url)
+                            if page["content"]:
+                                pages.append((page["title"], url, page["content"]))
+                    except ChatApiError as exc:
+                        log_line(f"官方网页抓取失败：{exc}")
+                    context = fetched_pages_context(pages)
+                    if context:
+                        messages = messages[:-1] + [{"role": "system", "content": context}, messages[-1]]
             redactor = UrlRedactor()
             native = self.native_client
             if native is None and is_deepseek_endpoint(self.config.base_url) and self.config.model.strip():
@@ -303,7 +588,7 @@ class ChatRunner(QObject):
                 native = DeepSeekNativeClient(self.config)
             if native is not None:
                 try:
-                    for chunk in native.stream(messages):
+                    for chunk in native.stream(_attach_images(messages, self.images, "anthropic")):
                         if self.cancelled:
                             return
                         safe = redactor.feed(chunk)
@@ -320,11 +605,19 @@ class ChatRunner(QObject):
                     redactor = UrlRedactor()
             if native is None:
                 if self.config.web_search and needs_web_search(query):
-                    try:
-                        messages = add_web_search_context(messages, query, self.search_client)
-                    except ChatApiError as exc:
-                        messages = add_search_failure_context(messages, str(exc))
-                for chunk in self.client.stream(self.config, messages):
+                    if is_deepseek_endpoint(self.config.base_url) and self.config.api_key.strip():
+                        # DeepSeek configurations never fall back to the free
+                        # scrapers; the official Search endpoint replaces them.
+                        try:
+                            messages = add_web_search_context(messages, query, OfficialSearchClient(self.config))
+                        except ChatApiError as exc:
+                            messages = add_search_failure_context(messages, f"官方接口：{exc}")
+                    else:
+                        try:
+                            messages = add_web_search_context(messages, query, self.search_client)
+                        except ChatApiError as exc:
+                            messages = add_search_failure_context(messages, str(exc))
+                for chunk in self.client.stream(self.config, _attach_images(messages, self.images, "openai")):
                     if self.cancelled:
                         return
                     safe = redactor.feed(chunk)

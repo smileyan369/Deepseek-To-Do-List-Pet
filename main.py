@@ -5,6 +5,29 @@ import sys
 import traceback
 
 
+def _crash_file() -> str:
+    """Where to record failures that happen before the normal logging exists."""
+    try:
+        base = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+                else os.path.dirname(os.path.abspath(__file__)))
+        return os.path.join(base, "crash.log")
+    except Exception:
+        return ""
+
+
+def _log_crash(detail: str) -> str:
+    """Write the traceback next to the exe; a frozen import error has no console."""
+    path = _crash_file()
+    if not path:
+        return ""
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(detail + "\n")
+    except OSError:
+        return ""
+    return path
+
+
 def _make_windowed_streams_safe() -> None:
     """Give a console-less build real stdout/stderr.
 
@@ -32,15 +55,7 @@ def _report_startup_failure(exc: BaseException) -> None:
         log_line("启动失败:\n" + detail)
     except Exception:
         pass
-    if not path:
-        try:
-            folder = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) \
-                else os.path.dirname(os.path.abspath(__file__))
-            path = os.path.join(folder, "pet-error.log")
-            with open(path, "a", encoding="utf-8") as handle:
-                handle.write(detail + "\n")
-        except OSError:
-            path = ""
+    path = _log_crash(detail) or path
     if getattr(sys, "frozen", False):
         try:
             import ctypes
@@ -59,20 +74,27 @@ def _report_startup_failure(exc: BaseException) -> None:
             pass
 
 
-_make_windowed_streams_safe()
+def main() -> None:
+    _make_windowed_streams_safe()
+    # Imported after the streams are safe, so a windowed build cannot crash on a
+    # library that writes to sys.stdout at import time.
+    from core.runtime_guard import preload_frozen_runtime
 
-from core.runtime_guard import preload_frozen_runtime
+    # Import the frozen runtime before the GUI: Windows temp cleaners can delete the
+    # extracted files while the pet runs (see core/runtime_guard.py).
+    preload_frozen_runtime()
 
-# Import the frozen runtime before the GUI: Windows temp cleaners can delete the
-# extracted files while the pet runs (see core/runtime_guard.py).
-preload_frozen_runtime()
+    from app.main_window import run
 
-from app.main_window import run
+    run()
+
 
 if __name__ == "__main__":
     try:
-        run()
+        main()
     except Exception as exc:
+        detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        _log_crash("--- startup failure ---\n" + detail)
         _report_startup_failure(exc)
         if getattr(sys, "frozen", False):
             sys.exit(1)

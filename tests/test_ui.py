@@ -1,5 +1,6 @@
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import base64
 import json
 import unittest
 import tempfile
@@ -12,7 +13,8 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QImage, QInputMethodEvent, QTextCursor
 from app.task_views import TaskEditor, TaskRow, TickCheckBox
 from app.balance_views import BalanceBubble
-from app.chat_views import ApiConfigDialog, ChatInputPanel, ChatRunner, SpeechBubble
+from app.chat_views import (MAX_ATTACHED_IMAGES, ApiConfigDialog, ChatInputPanel, ChatRunner,
+                            SpeechBubble, _attach_images, _encode_image, _model_can_see_images)
 from app.global_hotkey import GlobalVisibilityHotkey
 from app.main_window import PetWindow
 from app.character import CharacterWidget
@@ -95,11 +97,32 @@ class UiTests(unittest.TestCase):
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
         editor = TaskEditor(); saved = []
-        editor.saved.connect(lambda name, due, no_due: saved.append((name, due, no_due)))
+        editor.saved.connect(lambda name, due, no_due, priority: saved.append((name, due, no_due, priority)))
         editor.open_task(); QTest.qWait(30); editor.name.setText("回车保存")
         QTest.keyClick(editor.name, Qt.Key_Return)
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0][0], "回车保存")
+
+    def test_editor_offers_priority_one_to_five_and_saves_the_choice(self):
+        from PySide6.QtTest import QTest
+        editor = TaskEditor(); saved = []
+        editor.saved.connect(lambda name, due, no_due, priority: saved.append(priority))
+        editor.open_task(); QTest.qWait(20)
+        self.assertEqual(editor.priority.count(), 5)
+        self.assertEqual([editor.priority.itemData(i) for i in range(5)], [1, 2, 3, 4, 5])
+        self.assertEqual(editor.priority.currentData(), 3)  # 普通 is the neutral default
+        self.assertIn("1", editor.priority.itemText(0))
+        editor.priority.setCurrentIndex(editor.priority.findData(1))
+        editor.name.setText("最要紧的事")
+        editor._save()
+        self.assertEqual(saved, [1])
+        editor.close()
+
+    def test_editing_a_task_loads_its_priority(self):
+        editor = TaskEditor()
+        editor.open_task(Task("t1", "旧任务", None, "2026-01-01T00:00:00", 1, 2))
+        self.assertEqual(editor.priority.currentData(), 2)
+        editor.close()
 
     def test_task_due_colors_cover_upcoming_overdue_and_no_due(self):
         now = datetime(2026, 8, 8, 12, 0)
@@ -162,7 +185,6 @@ class UiTests(unittest.TestCase):
 
         editable = TaskRow(task); editable.edit_requested.connect(edits.append); editable.edit_button.click()
         self.assertEqual(edits, ["one"])
-
     def test_long_task_name_is_elided_with_full_tooltip(self):
         task = Task("long", "这是一个非常非常长的待办事项名称，用于验证稳定的省略显示", None, "2026-01-01T00:00:00", 1)
         row = TaskRow(task)
@@ -172,20 +194,52 @@ class UiTests(unittest.TestCase):
             show_text.assert_called_once()
             self.assertEqual(show_text.call_args.args[1], task.name)
 
+    def test_row_display_is_the_same_for_every_priority(self):
+        top = TaskRow(Task("p", "任务", None, "2026-01-01T00:00:00", 1, 1))
+        low = TaskRow(Task("q", "任务", None, "2026-01-01T00:00:00", 2, 5))
+        self.assertEqual(top.styleSheet(), low.styleSheet())
+        self.assertEqual(top.name.width(), low.name.width())
+        self.assertEqual(top.toolTip(), "")
+        self.assertEqual(low.toolTip(), "")
+        top.close(); low.close()
+
+    def test_pet_cannot_leave_a_screen(self):
+        from PySide6.QtCore import QPoint
+        with tempfile.TemporaryDirectory() as folder:
+            pet = PetWindow(DataStore(folder))
+            area = QApplication.primaryScreen().availableGeometry()
+            far = QPoint(area.right() + 4000, area.bottom() + 4000)
+            clamped = pet._clamp_pet(far)
+            self.assertGreaterEqual(clamped.x(), area.x())
+            self.assertGreaterEqual(clamped.y(), area.y())
+            self.assertLessEqual(clamped.x() + pet.width(), area.right() + 1)
+            self.assertLessEqual(clamped.y() + pet.height(), area.bottom() + 1)
+            pet.lan_server.stop()
+            pet.hide()
+
     def test_main_window_add_hide_and_restore(self):
         with tempfile.TemporaryDirectory() as folder:
             pet = PetWindow(DataStore(folder)); pet.show_all()
             tray_labels = [action.text() for action in pet.tray.contextMenu().actions() if not action.isSeparator()]
-            self.assertEqual(tray_labels, ["隐藏桌宠", "配置聊天 API", "开机自启", "创意工坊", "退出"])
-            self.assertEqual([a.text() for a in pet.pet_menu.actions() if not a.isSeparator()], ["隐藏桌宠", "配置聊天 API", "退出"])
+            for expected in ("隐藏桌宠", "配置聊天 API", "作业同步", "显示任务栏条",
+                             "手机同步…", "开机自启", "创意工坊", "退出", "把桌宠拉回来"):
+                self.assertIn(expected, tray_labels)
+            pet_labels = [a.text() for a in pet.pet_menu.actions() if not a.isSeparator()]
+            for expected in ("隐藏桌宠", "配置聊天 API", "作业同步", "把桌宠拉回来", "退出"):
+                self.assertIn(expected, pet_labels)
             pet.open_new(); app.processEvents(); pet.editor.name.setFocus(); app.processEvents()
             composing = QInputMethodEvent("zhongwen", [])
             QApplication.sendEvent(pet.editor.name, composing)
             pet._hide_overlays_if_outside()
             self.assertTrue(pet.editor.isVisible(), "中文输入法候选阶段不应触发自动收起")
             pet.editor.name.setText("保存的任务")
-            pet.save_editor("保存的任务", datetime(2026, 8, 8, 9, 10), False)
+            pet.save_editor("保存的任务", datetime(2026, 8, 8, 9, 10), False, 2)
             self.assertEqual(pet.tasks[0].name, "保存的任务")
+            self.assertEqual(pet.tasks[0].priority, 2)
+            pet.tasks[0].priority = 5; pet.refresh()
+            pet.edit_task(pet.tasks[0].id); app.processEvents()
+            self.assertEqual(pet.editor.priority.currentData(), 5)
+            pet.editor.hide()
             pet.hide_all(); self.assertTrue(pet.settings["hidden"]); self.assertFalse(pet.isVisible())
             pet.show_all(); self.assertFalse(pet.settings["hidden"]); pet.tray.hide(); pet.close()
 
@@ -199,6 +253,39 @@ class UiTests(unittest.TestCase):
             _, restored_settings = store.load()
             self.assertFalse(restored_settings["hidden"])
             pet.tray.hide(); pet.close()
+
+    def test_assignment_sync_menu_timer_and_toggle(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pet = PetWindow(DataStore(folder)); pet.show_all()
+            self.assertEqual(pet.sync_timer.interval(), 2 * 60 * 60 * 1000)
+            self.assertTrue(pet.auto_sync_action.isChecked())
+            self.assertEqual(pet.last_sync_action.text(), "尚未同步")
+            pet.sync_timer.stop(); pet.toggle_auto_sync(False)
+            self.assertFalse(pet.sync_timer.isActive())
+            pet.toggle_auto_sync(True)
+            self.assertTrue(pet.sync_timer.isActive())
+            self.assertTrue((Path(folder) / "assignment_sync.json").exists())
+            pet.assignment_state.known = ["chaoxing:1"]
+            with patch.object(pet, "sync_assignments") as sync:
+                pet.resync_all()
+            self.assertEqual(pet.assignment_state.known, [])
+            sync.assert_called_once_with(manual=True)
+            pet.tray.hide(); pet.close()
+
+    def test_qr_login_renders_a_pixmap(self):
+        from app.sync_views import qr_pixmap
+        pixmap = qr_pixmap("https://example.test/login?token=abc", 200)
+        self.assertFalse(pixmap.isNull())
+        self.assertEqual((pixmap.width(), pixmap.height()), (200, 200))
+
+    def test_sync_settings_require_a_rain_classroom_login(self):
+        from app.sync_views import SyncSettingsDialog
+        from core.assignments import AssignmentConfig
+        dialog = SyncSettingsDialog(AssignmentConfig(chaoxing_enabled=False, yuketang_enabled=True))
+        self.assertIn("未登录", dialog.login_state.text())
+        dialog._save()
+        self.assertIn("扫码", dialog.error.text())
+        dialog.close()
 
     def test_workshop_strip_pack_can_replace_character(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -369,14 +456,14 @@ class UiTests(unittest.TestCase):
             pet.open_chat(); QTest.qWait(50)
             received = []
             pet.chat_input.send_requested.disconnect(pet.send_chat)
-            pet.chat_input.send_requested.connect(received.append)
+            pet.chat_input.send_requested.connect(lambda text, images: received.append((text, images)))
             pet.chat_input.input.setPlainText("第一段")
             pet.chat_input.input.moveCursor(QTextCursor.End)
             QTest.keyClick(pet.chat_input.input, Qt.Key_Return, Qt.ShiftModifier)
             QTest.keyClicks(pet.chat_input.input, "second")
             self.assertEqual(received, [])
             QTest.keyClick(pet.chat_input.input, Qt.Key_Return)
-            self.assertEqual(received, ["第一段\nsecond"])
+            self.assertEqual(received, [("第一段\nsecond", [])])
             self.assertIn("Enter 发送", pet.chat_input.input.placeholderText())
             self.assertIn("Shift+Enter 换行", pet.chat_input.input.placeholderText())
             self.assertIn("Esc 退出", pet.chat_input.input.placeholderText())
@@ -445,6 +532,185 @@ class UiTests(unittest.TestCase):
         self.assertNotIn("**", rendered)
         self.assertIn("第一条", rendered)
         bubble.close()
+
+    def test_answer_can_be_selected_and_copied_with_ctrl_c(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtTest import QTest
+        bubble = SpeechBubble(); bubble.begin(QPoint(500, 400))
+        self.assertFalse(bubble.windowFlags() & Qt.WindowDoesNotAcceptFocus)
+        bubble.show_error("可以复制的回答"); app.processEvents()
+        bubble.text.selectAll()
+        QTest.keyClick(bubble.text, Qt.Key_C, Qt.ControlModifier)
+        self.assertEqual(QGuiApplication.clipboard().text(), "可以复制的回答")
+        bubble.close()
+
+    def test_clicking_the_answer_finishes_the_reveal_before_selecting(self):
+        from PySide6.QtCore import QPoint
+        bubble = SpeechBubble(); bubble.begin(QPoint(500, 400))
+        bubble.enqueue("还没有显示完的回答" * 40); app.processEvents()
+        self.assertTrue(bubble.pending)
+        bubble._take_focus()
+        self.assertEqual(bubble.pending, "")
+        self.assertIn("还没有显示完的回答", bubble.text.toPlainText())
+        bubble.close()
+
+    def test_panel_attaches_a_pasted_image_and_sends_it(self):
+        from PySide6.QtCore import QMimeData
+        panel = ChatInputPanel(); panel.show(); app.processEvents()
+        image = QImage(64, 48, QImage.Format_RGB32); image.fill(0xFF3366FF)
+        mime = QMimeData(); mime.setImageData(image)
+        panel.input.insertFromMimeData(mime); app.processEvents()
+        self.assertEqual(len(panel.images()), 1)
+        self.assertTrue(panel.thumb_row.isVisible())
+        self.assertEqual(panel.height(), 78 + 56)
+        sent = []
+        panel.send_requested.connect(lambda text, images: sent.append((text, images)))
+        panel.input.setPlainText("这是什么颜色？")
+        panel._send()
+        self.assertEqual(len(sent), 1)
+        text, images = sent[0]
+        self.assertEqual(text, "这是什么颜色？")
+        self.assertEqual(len(images), 1)
+        self.assertTrue(images[0].startswith(b"\x89PNG"))
+        self.assertEqual(panel.images(), [])
+        self.assertEqual(panel.height(), 78)
+        panel.close()
+
+    def test_image_only_message_and_the_attachment_cap(self):
+        panel = ChatInputPanel()
+        image = QImage(40, 40, QImage.Format_RGB32); image.fill(0xFF00FF00)
+        for _ in range(5):
+            panel._add_image(image)
+        self.assertEqual(len(panel.images()), MAX_ATTACHED_IMAGES)
+        sent = []
+        panel.send_requested.connect(lambda text, images: sent.append((text, images)))
+        panel._send()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "")
+        self.assertEqual(len(sent[0][1]), MAX_ATTACHED_IMAGES)
+        panel.close()
+
+    def test_large_screenshot_is_downscaled_before_sending(self):
+        big = QImage(4000, 3000, QImage.Format_RGB32); big.fill(0xFF123456)
+        data = _encode_image(big)
+        self.assertIsNotNone(data)
+        decoded = QImage.fromData(data)
+        self.assertLessEqual(max(decoded.width(), decoded.height()), 1600)
+        self.assertLessEqual(len(data), 3_500_000)
+
+    def test_attach_images_builds_anthropic_and_openai_blocks(self):
+        image = b"\x89PNG\r\n\x1a\nfake-bytes"
+        messages = [{"role": "user", "content": "看看这个"}]
+        anthropic = _attach_images(messages, [image], "anthropic")
+        block = anthropic[-1]["content"][0]
+        self.assertEqual(block["type"], "image")
+        self.assertEqual(block["source"]["media_type"], "image/png")
+        self.assertEqual(base64.b64decode(block["source"]["data"]), image)
+        self.assertEqual(anthropic[-1]["content"][-1], {"type": "text", "text": "看看这个"})
+        openai = _attach_images(messages, [image], "openai")
+        url = openai[-1]["content"][0]["image_url"]["url"]
+        self.assertTrue(url.startswith("data:image/png;base64,"))
+        self.assertEqual(base64.b64decode(url.split(",", 1)[1]), image)
+        self.assertEqual(messages[-1]["content"], "看看这个")
+        image_only = _attach_images([{"role": "user", "content": ""}], [image], "anthropic")
+        self.assertEqual([b["type"] for b in image_only[-1]["content"]], ["image"])
+
+    def test_only_flash_is_known_to_see_images(self):
+        self.assertTrue(_model_can_see_images("deepseek-flash"))
+        self.assertFalse(_model_can_see_images("deepseek-v4-pro"))
+
+    def test_runner_passes_image_blocks_to_the_native_client(self):
+        captured = {}
+
+        class FakeNative:
+            def stream(self, messages):
+                captured["messages"] = messages
+                yield "蓝色"
+
+        runner = ChatRunner(
+            ChatConfig("https://api.deepseek.com/v1", "deepseek-flash", "key"),
+            [{"role": "system", "content": "规则"}, {"role": "user", "content": "这是什么颜色"}],
+            native_client=FakeNative(), images=[b"\x89PNGfake"])
+        answers = []; failures = []
+        runner.finished.connect(answers.append); runner.failed.connect(failures.append)
+        runner._run()
+        self.assertEqual(answers, ["蓝色"])
+        self.assertEqual(failures, [])
+        last = captured["messages"][-1]
+        self.assertEqual(last["role"], "user")
+        self.assertEqual(last["content"][0]["type"], "image")
+        self.assertEqual(last["content"][-1]["text"], "这是什么颜色")
+
+    def test_deepseek_fallback_uses_official_search_not_free_sources(self):
+        from core.chat import ChatApiError as Err
+
+        class FailingNative:
+            def stream(self, messages):
+                raise Err("API 请求失败（HTTP 500）")
+                yield  # pragma: no cover
+
+        class Client:
+            def stream(self, config, messages):
+                self.messages = messages
+                yield "官方搜索后的回答"
+
+        class FreeSearch:
+            def __init__(self):
+                self.called = False
+
+            def search(self, query):
+                self.called = True
+                return [{"title": "免费", "url": "https://free", "summary": "x"}]
+
+        class Official:
+            def __init__(self, config):
+                pass
+
+            def search(self, query, count=6, need_content=False, limit=None):
+                return [{"title": "官方结果", "url": "https://o", "summary": "官方摘要"}]
+
+        client = Client(); free = FreeSearch()
+        runner = ChatRunner(
+            ChatConfig("https://api.deepseek.com/v1", "deepseek-flash", "key"),
+            [{"role": "system", "content": "规则"}, {"role": "user", "content": "搜索今天的新闻"}],
+            client=client, search_client=free, native_client=FailingNative())
+        answers = []; failures = []
+        runner.finished.connect(answers.append); runner.failed.connect(failures.append)
+        with patch("app.chat_views.OfficialSearchClient", Official):
+            runner._run()
+        self.assertEqual(answers, ["官方搜索后的回答"])
+        self.assertEqual(failures, [])
+        self.assertFalse(free.called)
+        self.assertIn("官方摘要", client.messages[-2]["content"])
+
+    def test_urls_in_the_message_are_fetched_with_the_official_tool(self):
+        captured = {}
+
+        class Native:
+            def stream(self, messages):
+                captured["messages"] = messages
+                yield "页面讲的是示例域名"
+
+        class Fetcher:
+            def __init__(self, config):
+                pass
+
+            def fetch(self, url):
+                return {"title": "示例页", "content": "这是示例页面的正文"}
+
+        runner = ChatRunner(
+            ChatConfig("https://api.deepseek.com/v1", "deepseek-flash", "key"),
+            [{"role": "system", "content": "规则"},
+             {"role": "user", "content": "帮我看看 https://example.com 讲了什么"}],
+            native_client=Native())
+        answers = []
+        runner.finished.connect(answers.append)
+        with patch("app.chat_views.OfficialFetchClient", Fetcher):
+            runner._run()
+        self.assertEqual(answers, ["页面讲的是示例域名"])
+        joined = json.dumps(captured["messages"], ensure_ascii=False)
+        self.assertIn("这是示例页面的正文", joined)
 
     def test_answer_reveals_by_catching_up_not_one_char_a_tick(self):
         """The old 38ms-per-character tick made a 300-char answer crawl for 11s."""

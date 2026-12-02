@@ -8,7 +8,7 @@ from PySide6.QtGui import QAction, QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDateTimeEdit, QHBoxLayout,
     QGraphicsOpacityEffect, QLabel, QLineEdit, QMenu, QPushButton, QStyle, QStyleOptionButton,
     QToolButton, QToolTip, QVBoxLayout, QWidget)
-from core.models import Task, current_minute
+from core.models import DEFAULT_PRIORITY, PRIORITY_LABELS, Task, clamp_priority, current_minute
 
 
 UPCOMING_WINDOW = timedelta(minutes=30)
@@ -149,12 +149,12 @@ class TaskList(QWidget):
 
 
 class TaskEditor(QWidget):
-    saved = Signal(str, object, bool) # name, datetime, no_due
+    saved = Signal(str, object, bool, int) # name, datetime, no_due, priority
     validation_failed = Signal()
     activity = Signal()
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.setAttribute(Qt.WA_TranslucentBackground); self.setFixedSize(570, 70); self.editing_id = None
+        self.setAttribute(Qt.WA_TranslucentBackground); self.setFixedSize(690, 70); self.editing_id = None
         outer = QHBoxLayout(self); outer.setContentsMargins(8, 8, 8, 8)
         self.content = QWidget(); self.content.setObjectName("editorContent")
         self.content.setStyleSheet("""
@@ -172,17 +172,27 @@ class TaskEditor(QWidget):
         self.name.returnPressed.connect(self._save)
         self.setAttribute(Qt.WA_InputMethodEnabled, True)
         self.date = QDateTimeEdit(); self.date.setDisplayFormat("yyyy-MM-dd"); self.date.setCalendarPopup(True); self.date.setFixedWidth(112)
-        self.hour = QComboBox(); self.hour.addItems([str(i).zfill(2) for i in range(24)]); self.hour.setFixedWidth(48)
-        self.minute = QComboBox(); self.minute.addItems([str(i).zfill(2) for i in range(60)]); self.minute.setFixedWidth(48)
+        self.hour = QComboBox(); self.hour.addItems([str(i).zfill(2) for i in range(24)]); self.hour.setFixedWidth(46)
+        self.minute = QComboBox(); self.minute.addItems([str(i).zfill(2) for i in range(60)]); self.minute.setFixedWidth(46)
+        self.priority = QComboBox(); self.priority.setFixedWidth(92)
+        self.priority.setToolTip("重要度：1 最重要，5 最低；数字越小，任务在列表里排得越靠上")
+        self.priority.setAccessibleName("重要度")
+        for value in sorted(PRIORITY_LABELS):
+            self.priority.addItem(f"{value} {PRIORITY_LABELS[value]}", value)
+        self.priority.setCurrentIndex(self.priority.findData(DEFAULT_PRIORITY))
         self.no_due = TickCheckBox("无截止时间"); self.no_due.toggled.connect(self._toggle_due)
         self.ok = QPushButton("确定"); self.ok.clicked.connect(self._save); self.ok.setFixedWidth(50)
-        for w in (self.name, self.date, self.hour, self.minute, self.no_due, self.ok): layout.addWidget(w)
+        for w in (self.name, self.date, self.hour, self.minute, self.priority, self.no_due, self.ok): layout.addWidget(w)
         outer.addWidget(self.content)
 
     def open_task(self, task: Task | None = None):
         self.editing_id = task.id if task else None; self.name.setText(task.name if task else "")
-        due = task.due_datetime if task else current_minute()
+        # A task without a deadline still needs concrete values in the pickers;
+        # they stay disabled, and "无截止时间" decides what gets saved.
+        due = (task.due_datetime if task else None) or current_minute()
         self.no_due.setChecked(task is not None and task.due_at is None)
+        priority = clamp_priority(task.priority if task else DEFAULT_PRIORITY)
+        self.priority.setCurrentIndex(max(0, self.priority.findData(priority)))
         self.date.setDateTime(QDateTime(due)); self.hour.setCurrentText(f"{due.hour:02d}"); self.minute.setCurrentText(f"{due.minute:02d}")
         self.show(); self.raise_()
         QTimer.singleShot(0, self._focus_name)
@@ -207,7 +217,7 @@ class TaskEditor(QWidget):
             self.validation_failed.emit()
             return
         dt = self.date.dateTime().toPython().replace(hour=int(self.hour.currentText()), minute=int(self.minute.currentText()), second=0, microsecond=0)
-        self.saved.emit(name, dt, self.no_due.isChecked())
+        self.saved.emit(name, dt, self.no_due.isChecked(), int(self.priority.currentData()))
 
     def enterEvent(self, event): self.activity.emit(); super().enterEvent(event)
     def leaveEvent(self, event): self.activity.emit(); super().leaveEvent(event)

@@ -5,7 +5,12 @@ __pycache__/
 build/
 dist/
 dist-release/
+build-new/
+dist-new/
 tmp/
+mobile/build/
+mobile/build.local.ps1
+*.keystore
 
 .env
 .env.*
@@ -13,6 +18,7 @@ tmp/
 chat_config.json
 chat_history.json
 chat_history.backup.json
+assignment_sync.json
 聊天记录.md
 data.json
 data.backup.json

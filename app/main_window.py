@@ -3,21 +3,28 @@ from __future__ import annotations
 import os
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from PySide6.QtCore import QEvent, QPoint, QTimer, Qt
 from PySide6.QtGui import QAction, QCursor, QGuiApplication, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon, QWidget
 from app.balance_views import BalanceBubble, BalanceRunner
 from app.character import CharacterWidget, asset_path
-from app.chat_views import ActionChooser, ApiConfigDialog, ChatInputPanel, ChatRunner, SpeechBubble
+from app.chat_views import ActionChooser, ApiConfigDialog, ChatInputPanel, ChatRunner, SpeechBubble, _model_can_see_images
 from app.global_hotkey import GlobalVisibilityHotkey
+from app.lan_sync_views import LanSyncBridge, LanSyncSettingsDialog
+from app.sync_views import SyncRunner, SyncSettingsDialog
 from app.task_views import TaskEditor, TaskList
+from app.taskbar_band import QuickAdd, TaskBarBand
 from core.animation import AnimationStateMachine, PetState
+from core.assignments import AssignmentStore, merge_into_tasks
 from core.chat import ChatConfigStore, ChatMemory
 from core.character_pack import CharacterPack, discover_character_packs, write_workshop_template
 from core.diagnostics import log_line
 from core.interaction import classify_press
-from core.models import Task, sorted_tasks
+from core.lan_sync import (LanSyncServer, LanSyncStore, build_response, local_ip,
+                           merge_phone_payload, now_ms)
+from core.models import Task, clamp_priority, sorted_tasks
 from core.positioning import Rect, fit_overlay_position, restore_position
 from core.runtime_guard import cleanup_stale_extractions
 from core.single_instance import (SingleInstanceGuard, create_show_request_event,
@@ -29,6 +36,12 @@ from core.store import DataStore
 # only caps how often a burst of hovers can hit the API. The official balance moves
 # within seconds, and a long cache made the bubble disagree with the console.
 BALANCE_TTL_SECONDS = 20
+
+# The user asked for a check every two hours while the PC is on; the first check
+# runs right after login/start so a reboot does not wait two hours for news.
+SYNC_INTERVAL_MS = 2 * 60 * 60 * 1000
+SYNC_START_DELAY_MS = 3_000
+SYNC_RETRY_DELAY_MS = 90_000
 
 
 class PetWindow(QWidget):
@@ -42,7 +55,22 @@ class PetWindow(QWidget):
         if startup_launch:
             self.settings["hidden"] = False
         self.chat_config_store = ChatConfigStore(self.store.data_dir); self.chat_config = self.chat_config_store.load()
-        self.chat_memory = ChatMemory(self.store.data_dir); self.chat_active = False; self.chat_runner = None; self.chat_received = False
+        self.assignment_store = AssignmentStore(self.store.data_dir)
+        self.assignment_config, self.assignment_state = self.assignment_store.load()
+        self.lan_store = LanSyncStore(self.store.data_dir)
+        self.lan_config = self.lan_store.load()
+        self.tombstones = self.lan_store.load_tombstones()
+        self._prune_tombstones()
+        self.lan_bridge = LanSyncBridge(self)
+        self.lan_server = LanSyncServer(
+            self.lan_config, self.lan_bridge.request, self._phone_snapshot,
+            lambda: len(self.tasks))
+        self.sync_runner = None
+        self._sync_manual = False
+        self._startup_retry_used = False
+        self.sync_timer = QTimer(self); self.sync_timer.setInterval(SYNC_INTERVAL_MS)
+        self.sync_timer.timeout.connect(lambda: self.sync_assignments(manual=False))
+        self.chat_memory = ChatMemory(self.store.data_dir); self.chat_active = False; self.chat_runner = None; self.chat_received = False; self._previous_turn_had_images = False
         self.character_roots = self._character_roots()
         self.character_packs = self._discover_character_packs()
         selected_pack = self.character_packs.get(self.settings.get("character_id"), self._default_character_pack())
@@ -54,11 +82,32 @@ class PetWindow(QWidget):
         self.editor.saved.connect(self.save_editor); self.editor.validation_failed.connect(lambda: self.character.play_once("failed")); self.list.activity.connect(self._schedule_hide); self.editor.activity.connect(self._schedule_hide)
         self.chooser.chat_selected.connect(self.open_chat); self.chooser.task_selected.connect(self.open_new); self.chooser.activity.connect(self._schedule_hide)
         self.chat_input.send_requested.connect(self.send_chat); self.chat_input.close_requested.connect(self.end_chat); self.chat_input.activity.connect(self._schedule_hide)
+        self.bubble.escape_pressed.connect(self._bubble_escape)
+        # Attaching an image grows the input panel; keep it anchored to the pet.
+        self.chat_input.height_changed.connect(lambda: self._move_near_pet(self.chat_input) if self.chat_input.isVisible() else None)
         self.press_at = 0; self.press_pos = QPoint(); self.long_started = False; self.drag_offset = QPoint(); self.panel_offsets = []
         self.long_press_timer = QTimer(self); self.long_press_timer.setSingleShot(True); self.long_press_timer.timeout.connect(self._begin_long_press)
         self.hide_timer = QTimer(self); self.hide_timer.setSingleShot(True); self.hide_timer.timeout.connect(self._hide_overlays_if_outside)
         self.tick_timer = QTimer(self); self.tick_timer.timeout.connect(self._tick); self.tick_timer.start(250)
+        self.band = TaskBarBand()
+        self.quick = QuickAdd()
+        self.band.add_requested.connect(self._band_add)
+        self.band.show_pet_requested.connect(self.show_all)
+        self.band.sync_requested.connect(self.show_sync_address)
+        self.band.settings_requested.connect(self.configure_lan_sync)
+        self.band.hide_requested.connect(lambda: self.toggle_band(False))
+        self.quick.submitted.connect(self._quick_submitted)
+        self.band_timer = QTimer(self); self.band_timer.setInterval(30_000)
+        self.band_timer.timeout.connect(self._refresh_band); self.band_timer.start()
         self._restore_position(); self._create_tray(); self.refresh()
+        # Off by default: the phone pins the next task in its notification shade,
+        # and on the desktop the strip only competed with the pet's own panels.
+        if self.settings.get("band_visible", False):
+            self.band.place(); self.band.show()
+        self._start_lan_sync()
+        if self.assignment_config.auto_sync:
+            self.sync_timer.start()
+            QTimer.singleShot(SYNC_START_DELAY_MS, self._initial_sync)
         if startup_launch:
             self._save()
         if self.settings.get("autostart"):
@@ -76,21 +125,52 @@ class PetWindow(QWidget):
         self.tray = QSystemTrayIcon(self.app_icon, self)
         self.tray.setToolTip("待办桌宠\nCtrl+Shift+Z 显示/隐藏")
         menu = QMenu()
+        self.sync_now_action = QAction("立即同步", self)
+        self.sync_now_action.triggered.connect(lambda: self.sync_assignments(manual=True))
+        self.resync_action = QAction("重新同步（恢复已删除的作业）", self)
+        self.resync_action.triggered.connect(self.resync_all)
+        self.auto_sync_action = QAction("自动同步（每 2 小时）", self)
+        self.auto_sync_action.setCheckable(True); self.auto_sync_action.setChecked(self.assignment_config.auto_sync)
+        self.auto_sync_action.triggered.connect(self.toggle_auto_sync)
+        self.sync_settings_action = QAction("同步设置…", self)
+        self.sync_settings_action.triggered.connect(self.configure_assignment_sync)
+        self.last_sync_action = QAction("尚未同步", self); self.last_sync_action.setEnabled(False)
+        self._update_sync_status()
         self.hide_action = QAction("隐藏桌宠", menu); self.hide_action.setCheckable(True); self.hide_action.triggered.connect(self.toggle_hidden)
         self.autostart_action = QAction("开机自启", menu); self.autostart_action.setCheckable(True); self.autostart_action.triggered.connect(self.toggle_autostart)
         api_action = QAction("配置聊天 API", menu); api_action.triggered.connect(self.configure_chat_api)
+        self.lan_action = QAction("手机同步…", menu); self.lan_action.triggered.connect(self.configure_lan_sync)
+        self.band_action = QAction("显示任务栏条", menu); self.band_action.setCheckable(True)
+        self.band_action.setChecked(bool(self.settings.get("band_visible", False))); self.band_action.triggered.connect(self.toggle_band)
         self.character_menu = QMenu("创意工坊", menu)
         self._populate_character_menu()
         exit_action = QAction("退出", menu); exit_action.triggered.connect(self.quit)
-        menu.addAction(self.hide_action); menu.addAction(api_action); menu.addSeparator(); menu.addAction(self.autostart_action); menu.addSeparator(); menu.addMenu(self.character_menu); menu.addSeparator(); menu.addAction(exit_action)
+        self.bring_back_action = QAction("把桌宠拉回来", menu)
+        self.bring_back_action.triggered.connect(self.bring_pet_back)
+        menu.addAction(self.bring_back_action)
+        menu.addAction(self.hide_action); menu.addAction(api_action); menu.addMenu(self._make_sync_menu(menu)); menu.addSeparator(); menu.addAction(self.band_action); menu.addAction(self.lan_action); menu.addSeparator(); menu.addAction(self.autostart_action); menu.addSeparator(); menu.addMenu(self.character_menu); menu.addSeparator(); menu.addAction(exit_action)
         self.tray.setContextMenu(menu); self.tray.activated.connect(lambda reason: self.toggle_hidden() if reason == QSystemTrayIcon.DoubleClick else None)
         self.hide_action.setChecked(bool(self.settings.get("hidden"))); self.autostart_action.setChecked(bool(self.settings.get("autostart"))); self.tray.show()
 
         self.pet_menu = QMenu()
         hide_pet = self.pet_menu.addAction("隐藏桌宠"); hide_pet.triggered.connect(self.hide_all)
         configure = self.pet_menu.addAction("配置聊天 API"); configure.triggered.connect(self.configure_chat_api)
+        self.pet_menu.addMenu(self._make_sync_menu(self.pet_menu))
         self.pet_menu.addSeparator()
+        bring_back = self.pet_menu.addAction("把桌宠拉回来")
+        bring_back.triggered.connect(self.bring_pet_back)
         quit_pet = self.pet_menu.addAction("退出"); quit_pet.triggered.connect(self.quit)
+
+    def _make_sync_menu(self, parent) -> QMenu:
+        menu = QMenu("作业同步", parent)
+        menu.addAction(self.sync_now_action)
+        menu.addAction(self.resync_action)
+        menu.addAction(self.auto_sync_action)
+        menu.addSeparator()
+        menu.addAction(self.sync_settings_action)
+        menu.addSeparator()
+        menu.addAction(self.last_sync_action)
+        return menu
 
     def _character_roots(self) -> list[Path]:
         app_root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
@@ -134,7 +214,38 @@ class PetWindow(QWidget):
 
     def _restore_position(self):
         screens = [Rect(s.availableGeometry().x(), s.availableGeometry().y(), s.availableGeometry().width(), s.availableGeometry().height()) for s in QApplication.screens()]
-        self.move(*restore_position(self.settings.get("pet_position"), screens, (self.width(), self.height())))
+        x, y = restore_position(self.settings.get("pet_position"), screens, (self.width(), self.height()))
+        self.move(self._clamp_pet(QPoint(x, y)))
+
+    def _screen_for(self, point: QPoint):
+        """The screen to keep the pet on: the one under the cursor, else its own."""
+        screen = QApplication.screenAt(point)
+        if screen is None:
+            screen = QApplication.screenAt(self.geometry().center())
+        return screen or QApplication.primaryScreen()
+
+    def _clamp_pet(self, point: QPoint) -> QPoint:
+        """Never let the window leave a display's work area."""
+        screen = self._screen_for(point)
+        if screen is None:
+            return point
+        area = screen.availableGeometry()
+        x = max(area.x(), min(point.x(), area.x() + area.width() - self.width()))
+        y = max(area.y(), min(point.y(), area.y() + area.height() - self.height()))
+        return QPoint(x, y)
+
+    def bring_pet_back(self):
+        """Rescue hatch when it is already somewhere unusable."""
+        screen = QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen else None
+        x = (area.x() + (area.width() - self.width()) // 2) if area else 100
+        y = (area.y() + (area.height() - self.height()) // 2) if area else 100
+        self.move(x, y)
+        self.show_all()
+        self.settings["pet_position"] = [self.x(), self.y()]
+        self._save()
+        self.tray.showMessage("桌宠已回到主屏幕", "拖到屏幕边缘也不会再跑出去。",
+                              QSystemTrayIcon.Information, 3000)
 
     def _screen_rect(self, point: QPoint | None = None) -> Rect:
         target = point or self.geometry().center()
@@ -159,7 +270,9 @@ class PetWindow(QWidget):
         except OSError as exc:
             # A failed save must never stop the pet from starting or running.
             log_line(f"保存数据失败（{exc}），本次修改不会被记住。")
-    def refresh(self): self.list.set_tasks(sorted_tasks(self.tasks))
+    def refresh(self):
+        self.list.set_tasks(sorted_tasks(self.tasks))
+        self._refresh_band()
 
     def eventFilter(self, watched, event):
         if watched is self.character:
@@ -174,17 +287,26 @@ class PetWindow(QWidget):
                 if not self.chat_active: self.hide_overlays(); self._interact()
                 return True
             if event.type() == QEvent.MouseMove and self.press_at:
+                if not (event.buttons() & Qt.LeftButton):
+                    # The release never arrived (a tray balloon from the assignment
+                    # sync can eat it). Without this the next hover drags the pet
+                    # to the cursor - "碰它一下就跳很远".
+                    self._abandon_press()
+                    return False
                 now = time.monotonic_ns() // 1_000_000
                 distance = (event.globalPosition().toPoint() - self.press_pos).manhattanLength()
                 if not self.long_started and (now - self.press_at >= 200 or distance >= 6): self._begin_long_press()
                 if self.long_started:
-                    target = event.globalPosition().toPoint() - self.drag_offset
+                    target = self._clamp_pet(event.globalPosition().toPoint() - self.drag_offset)
                     before = self.pos(); self.move(target)
                     # Chatting keeps its pose: the pet slides without the running animation.
                     if not self.chat_active:
                         if target.x() < before.x(): self.character.force_state("running_left")
                         elif target.x() > before.x(): self.character.force_state("running_right")
                     self._follow_panels(self.x() - before.x(), self.y() - before.y()); return True
+            if event.type() == QEvent.Leave and self.press_at and not self.long_started:
+                # A press that ended outside the character must not linger either.
+                self._abandon_press()
             if event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
                 now = time.monotonic_ns() // 1_000_000; distance = (event.globalPosition().toPoint() - self.press_pos).manhattanLength(); result = classify_press(now - self.press_at, distance, self.long_started)
                 self.press_at = 0; self.long_press_timer.stop()
@@ -195,6 +317,19 @@ class PetWindow(QWidget):
                     self.settings["pet_position"] = [self.x(), self.y()]; self._save()
                 return True
         return super().eventFilter(watched, event)
+
+    def _abandon_press(self):
+        """Forget a press whose release we never saw."""
+        now = time.monotonic_ns() // 1_000_000
+        self.press_at = 0
+        self.long_press_timer.stop()
+        if self.long_started:
+            self.long_started = False
+            if not self.chat_active:
+                self.machine.drag(False, now)
+                self.character.force_state("idle")
+            self.settings["pet_position"] = [self.x(), self.y()]
+            self._save()
 
     def _begin_long_press(self):
         if not self.press_at or self.long_started: return
@@ -304,7 +439,7 @@ class PetWindow(QWidget):
         self._move_near_pet(self.chat_input)
         self.chat_input.set_busy(self.chat_runner is not None); self.chat_input.open_panel(); self.character.set_state("waiting")
 
-    def send_chat(self, text: str):
+    def send_chat(self, text: str, images=None):
         if self.chat_runner is not None:
             return
         self.chat_config = self.chat_config_store.load()
@@ -312,11 +447,26 @@ class PetWindow(QWidget):
             self.chat_input.set_busy(False); self.end_chat()
             QMessageBox.information(self, "聊天 API 未配置", "请先右键桌宠，选择“配置聊天 API”。")
             return
-        messages = self.chat_memory.messages_for(text)
-        self.chat_memory.append("user", text)
+        images = list(images or [])
+        if images and not _model_can_see_images(self.chat_config.model):
+            # deepseek-v4-pro silently drops image blocks; never lose the input.
+            self.chat_input.restore(text, images)
+            self.bubble.begin(self._bubble_anchor())
+            self.bubble.show_error(f"当前模型（{self.chat_config.model}）不支持图片识别："
+                                   "请到“配置聊天 API”改用 deepseek-flash。")
+            return
+        messages = self.chat_memory.messages_for(text or "[图片]")
+        if not images and self._previous_turn_had_images:
+            # The image only rode along with its own turn; say so instead of
+            # letting the model pretend it can still see it.
+            messages = messages[:-1] + [{"role": "system", "content": "上一轮用户发送过图片，但本次请求没有附带原图；如果用户追问图片内容，请说明需要重新发送图片。"}, messages[-1]]
+        self._previous_turn_had_images = bool(images)
+        # Images ride along with this request only; the history keeps a placeholder.
+        history_text = text if not images else (text + "（含图片）" if text else "[图片]")
+        self.chat_memory.append("user", history_text)
         self.chat_received = False; self.chat_input.set_busy(True)
         self.bubble.begin(self._bubble_anchor()); self.bubble.show_error("想一想...")
-        runner = ChatRunner(self.chat_config, messages); self.chat_runner = runner
+        runner = ChatRunner(self.chat_config, messages, images=images); self.chat_runner = runner
         runner.chunk.connect(lambda chunk, current=runner: self._chat_chunk(current, chunk))
         runner.finished.connect(lambda answer, current=runner: self._chat_finished(current, answer))
         runner.failed.connect(lambda message, current=runner: self._chat_failed(current, message))
@@ -333,7 +483,8 @@ class PetWindow(QWidget):
         if runner is not self.chat_runner:
             return
         self.chat_memory.append("assistant", answer); self.chat_runner = None
-        self.chat_input.set_busy(False)
+        # A reader who clicked the answer keeps its focus; otherwise hand typing back.
+        self.chat_input.set_busy(False, refocus=not self.bubble.isActiveWindow())
         if self.chat_active and not self.chat_received:
             self.bubble.begin(self._bubble_anchor()); self.bubble.enqueue(answer)
         if self.chat_active:
@@ -363,6 +514,11 @@ class PetWindow(QWidget):
         self.chat_input.hide(); self.chat_input.set_busy(False); self.bubble.hide(); self.bubble.reveal_timer.stop()
         self.character.force_state("idle")
 
+    def _bubble_escape(self):
+        """Esc on the answer hands typing back to the chat box instead of ending chat."""
+        if self.chat_active:
+            self.chat_input.focus_input()
+
     def configure_chat_api(self):
         dialog = ApiConfigDialog(self.chat_config_store.load(), self)
         cursor = QCursor.pos(); self._move_visible(dialog, cursor.x() - dialog.width() // 2, cursor.y() - 30, self._screen_rect(cursor))
@@ -374,17 +530,214 @@ class PetWindow(QWidget):
             return True
         return False
 
-    def save_editor(self, name, due, no_due):
+    def _initial_sync(self):
+        if self.assignment_config.auto_sync and self.assignment_config.configured:
+            self.sync_assignments(manual=False)
+
+    def sync_assignments(self, manual: bool = True):
+        if self.sync_runner is not None:
+            return
+        if not self.assignment_config.configured:
+            if manual and self.configure_assignment_sync():
+                self.sync_assignments(manual=True)
+            return
+        self.sync_runner = SyncRunner(self.assignment_config)
+        self.sync_runner.finished.connect(self._sync_finished)
+        self._sync_manual = manual
+        self.sync_runner.start()
+        if manual:
+            self.tray.showMessage("作业同步", "正在检查学习通和雨课堂…", QSystemTrayIcon.Information, 1500)
+
+    def resync_all(self):
+        """Forget which assignments were already placed, so deleted ones return."""
+        self.assignment_state.known = []
+        self._save_assignment_config()
+        self.sync_assignments(manual=True)
+
+    def _sync_finished(self, assignments, errors):
+        self.sync_runner = None
+        report = merge_into_tasks(self.tasks, assignments, self.assignment_state)
+        report.errors = list(errors)
+        self.assignment_state.last_sync = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.assignment_state.last_result = report.summary()
+        self.refresh(); self._save(); self._save_assignment_config(); self._update_sync_status()
+        if report.added or report.updated or errors:
+            icon = QSystemTrayIcon.Warning if errors else QSystemTrayIcon.Information
+            self.tray.showMessage("作业同步", report.summary(), icon, 5000)
+        self._drop_dead_yuketang_session(errors)
+        if errors and not self._sync_manual and not self._startup_retry_used:
+            # Login/network can still be waking up right after Windows logon.
+            self._startup_retry_used = True
+            QTimer.singleShot(SYNC_RETRY_DELAY_MS, lambda: self.sync_assignments(manual=False))
+        log_line("作业同步：" + report.summary() + (f"（跳过 {report.skipped}）" if report.skipped else ""))
+
+    def _drop_dead_yuketang_session(self, errors: list[str]) -> None:
+        """Stop claiming 雨课堂 is logged in once the server says otherwise."""
+        if not self.assignment_config.yuketang_sessionid:
+            return
+        expired = any("雨课堂" in str(error) and "登录已失效" in str(error) for error in errors)
+        if not expired:
+            return
+        self.assignment_config.yuketang_sessionid = ""
+        self.assignment_config.yuketang_enabled = False
+        self._save_assignment_config()
+        self.tray.showMessage("雨课堂登录已失效",
+                              "已标记为未登录。右键「作业同步」→「同步设置」重新扫码。",
+                              QSystemTrayIcon.Warning, 8000)
+        log_line("雨课堂会话失效，已清除本地 sessionid")
+
+    def toggle_auto_sync(self, enabled: bool):
+        self.assignment_config.auto_sync = bool(enabled)
+        if enabled:
+            self.sync_timer.start()
+            self.tray.showMessage("作业同步", "已开启：每 2 小时检查一次，电脑开机后约 1 分钟先查一次。", QSystemTrayIcon.Information, 4000)
+        else:
+            self.sync_timer.stop()
+            self.tray.showMessage("作业同步", "已关闭自动同步，右键仍可手动同步。", QSystemTrayIcon.Information, 3000)
+        self._save_assignment_config()
+        self.auto_sync_action.setChecked(self.assignment_config.auto_sync)
+        self._update_sync_status()
+
+    def configure_assignment_sync(self) -> bool:
+        dialog = SyncSettingsDialog(self.assignment_config, self)
+        cursor = QCursor.pos()
+        self._move_visible(dialog, cursor.x() - dialog.width() // 2, cursor.y() - 40, self._screen_rect(cursor))
+        if dialog.exec() != SyncSettingsDialog.Accepted:
+            return False
+        self.assignment_config = dialog.value()
+        self._save_assignment_config()
+        self.auto_sync_action.setChecked(self.assignment_config.auto_sync)
+        if self.assignment_config.auto_sync:
+            self.sync_timer.start()
+        else:
+            self.sync_timer.stop()
+        self._update_sync_status()
+        self.tray.showMessage("作业同步", "设置已保存。", QSystemTrayIcon.Information, 2500)
+        if self.assignment_config.configured:
+            self.sync_assignments(manual=True)
+        return True
+
+    def _save_assignment_config(self):
+        try:
+            self.assignment_store.save(self.assignment_config, self.assignment_state)
+        except OSError as exc:
+            log_line(f"保存作业同步设置失败（{exc}）")
+
+    def _update_sync_status(self):
+        if not hasattr(self, "last_sync_action"):
+            return
+        self.last_sync_action.setText(
+            f"上次同步：{self.assignment_state.last_sync}" if self.assignment_state.last_sync else "尚未同步")
+
+    # ------------------------------------------------------- phone (LAN) sync
+    def _prune_tombstones(self):
+        cutoff = now_ms() - 30 * 24 * 3600 * 1000
+        self.tombstones = {key: value for key, value in self.tombstones.items()
+                           if value >= cutoff}
+
+    def _start_lan_sync(self):
+        if not self.lan_config.enabled:
+            return
+        if self.lan_server.start():
+            log_line(f"手机同步已启动：http://{local_ip()}:{self.lan_config.port}/")
+        else:
+            log_line("手机同步启动失败：" + self.lan_server.error)
+
+    def _save_lan_sync(self):
+        try:
+            self.lan_store.save(self.lan_config, self.tombstones)
+        except OSError as exc:
+            log_line(f"保存手机同步设置失败（{exc}）")
+
+    def _phone_snapshot(self):
+        return build_response(self.tasks, self.tombstones)
+
+    def handle_phone_sync(self, payload: dict) -> dict:
+        """Runs on the UI thread (through LanSyncBridge), so Qt state is safe."""
+        tasks, tombstones, report = merge_phone_payload(self.tasks, self.tombstones, payload)
+        self.tasks[:] = tasks
+        self.tombstones = tombstones
+        self.lan_config.last_sync = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.lan_config.last_result = report.summary()
+        self.refresh(); self._save(); self._save_lan_sync()
+        log_line("手机同步：" + report.summary())
+        if report.added or report.updated or report.removed:
+            self.tray.showMessage("手机同步", report.summary(),
+                                  QSystemTrayIcon.Information, 3000)
+        return build_response(self.tasks, self.tombstones)
+
+    def show_sync_address(self):
+        address = f"http://{local_ip()}:{self.lan_config.port}/"
+        self.tray.showMessage("手机同步", f"手机浏览器打开 {address}",
+                              QSystemTrayIcon.Information, 6000)
+
+    def lan_qr_png(self) -> bytes | None:
+        return self.lan_server.qr_png()
+
+    def configure_lan_sync(self) -> bool:
+        dialog = LanSyncSettingsDialog(self.lan_config, self, self)
+        cursor = QCursor.pos()
+        self._move_visible(dialog, cursor.x() - dialog.width() // 2, cursor.y() - 60,
+                           self._screen_rect(cursor))
+        if dialog.exec() != LanSyncSettingsDialog.Accepted:
+            return False
+        self.lan_config = dialog.value()
+        self._save_lan_sync()
+        if self.lan_config.enabled:
+            if not self.lan_server.restart(self.lan_config):
+                self.tray.showMessage("手机同步", self.lan_server.error,
+                                      QSystemTrayIcon.Warning, 6000)
+        else:
+            self.lan_server.stop()
+        self.show_sync_address()
+        return True
+
+    def toggle_band(self, visible: bool | None = None):
+        if visible is None:
+            visible = not self.band.isVisible()
+        if visible:
+            self.band.place(); self.band.show()
+        else:
+            self.band.hide()
+        self.settings["band_visible"] = bool(visible)
+        if hasattr(self, "band_action"):
+            self.band_action.setChecked(bool(visible))
+        self._save()
+
+    def _band_add(self):
+        self.quick.open_above(self.band)
+
+    def _quick_submitted(self, text: str):
+        self.tasks.append(Task.create(text, None))
+        self.refresh(); self._save(); self.character.play_once("jumping")
+        log_line("任务条新增：" + text)
+        self.tray.showMessage("记好了", text, QSystemTrayIcon.Information, 2000)
+
+    def _refresh_band(self):
+        if hasattr(self, "band"):
+            self.band.set_tasks(self.tasks)
+
+    def _note_removed(self, task_id: str):
+        """A finished task leaves the list; the phone needs a tombstone to follow."""
+        self.tombstones[task_id] = now_ms()
+        self._save_lan_sync()
+
+
+    def save_editor(self, name, due, no_due, priority):
         if self.editor.editing_id:
-            task = next(t for t in self.tasks if t.id == self.editor.editing_id); task.name = name; task.due_at = None if no_due else due.isoformat()
-        else: self.tasks.append(Task.create(name, None if no_due else due))
+            task = next(t for t in self.tasks if t.id == self.editor.editing_id)
+            task.name = name; task.due_at = None if no_due else due.isoformat(); task.priority = clamp_priority(priority); task.touch()
+        else: self.tasks.append(Task.create(name, None if no_due else due, priority))
         self.editor.hide(); self.refresh(); self._save(); self.character.play_once("jumping")
 
     def delete_task(self, task_id: str):
         answer = QMessageBox.question(self, "删除任务", "确定删除这个任务吗？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if answer == QMessageBox.Yes: self.tasks = [t for t in self.tasks if t.id != task_id]; self.refresh(); self._save()
+        if answer == QMessageBox.Yes:
+            self._note_removed(task_id)
+            self.tasks = [t for t in self.tasks if t.id != task_id]; self.refresh(); self._save()
 
     def complete_task(self, task_id: str):
+        self._note_removed(task_id)
         self.tasks = [t for t in self.tasks if t.id != task_id]; self.refresh(); self._save(); self.character.play_once("jumping")
 
     def hide_overlays(self):
@@ -426,6 +779,10 @@ class PetWindow(QWidget):
         except OSError: return False
 
     def quit(self):
+        try: self.lan_server.stop()
+        except Exception: pass
+        try: self.band.hide(); self.quick.hide()
+        except Exception: pass
         self._save(); self.tray.hide(); self.list.hide(); self.editor.hide(); self.chooser.hide(); self.chat_input.hide(); self.bubble.hide(); self.balance_bubble.hide()
         QApplication.instance().removeEventFilter(self); QApplication.quit()
     def closeEvent(self, event): self.quit(); event.accept()
