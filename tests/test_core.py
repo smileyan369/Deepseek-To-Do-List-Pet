@@ -703,6 +703,56 @@ class NativeSearchTests(unittest.TestCase):
         tool_block = next(b for b in continuation["content"] if b["type"] == "server_tool_use")
         self.assertEqual(tool_block["input"], {"query": "德杯"})
 
+    def test_thinking_that_eats_the_budget_retries_without_thinking(self):
+        first = [
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "thinking_delta", "thinking": "想了很久"}},
+            {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}},
+            {"type": "message_stop"},
+        ]
+        second = [
+            _text_start(0),
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "text_delta", "text": "终于有答案了"}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ]
+        calls = []
+
+        def fake_urlopen(request, timeout=None):
+            calls.append(json.loads(request.data.decode("utf-8")))
+            return _FakeResponse(_sse(*(first if len(calls) == 1 else second)))
+
+        with patch("core.native_chat.urlopen", side_effect=fake_urlopen):
+            chunks = list(DeepSeekNativeClient(self._config()).stream(
+                [{"role": "user", "content": "hi"}]))
+        self.assertEqual(chunks, ["终于有答案了"])
+        self.assertEqual(calls[0]["max_tokens"], DeepSeekNativeClient.MAX_TOKENS)
+        self.assertNotIn("thinking", calls[0])
+        self.assertEqual(calls[1]["thinking"], {"type": "disabled"})
+        self.assertEqual(calls[1]["max_tokens"], DeepSeekNativeClient.FALLBACK_MAX_TOKENS)
+
+    def test_still_empty_after_the_retry_raises_a_clear_error(self):
+        events = [
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "thinking_delta", "thinking": "还在想"}},
+            {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}},
+            {"type": "message_stop"},
+        ]
+        with patch("core.native_chat.urlopen", return_value=_FakeResponse(_sse(*events))):
+            with self.assertRaises(ChatApiError) as raised:
+                list(DeepSeekNativeClient(self._config()).stream([{"role": "user", "content": "hi"}]))
+        self.assertIn("思考", str(raised.exception))
+
+    def test_sse_error_event_is_surfaced_instead_of_a_silent_empty_answer(self):
+        events = [{"type": "error", "error": {"type": "overloaded_error", "message": "服务繁忙，请稍后再试"}}]
+        with patch("core.native_chat.urlopen", return_value=_FakeResponse(_sse(*events))):
+            with self.assertRaises(ChatApiError) as raised:
+                list(DeepSeekNativeClient(self._config()).stream([{"role": "user", "content": "hi"}]))
+        self.assertIn("服务繁忙", str(raised.exception))
+
     def test_error_classification_and_endpoint_detection(self):
         self.assertFalse(is_transient_error(ChatApiError("API 请求失败（HTTP 401）: invalid key")))
         self.assertFalse(is_transient_error(ChatApiError("API 请求失败（HTTP 400）")))

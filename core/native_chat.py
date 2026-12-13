@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from .chat import ChatApiError
+from .diagnostics import log_line
 from .runtime_guard import removed_runtime_hint, was_runtime_removed
 
 
@@ -154,6 +155,12 @@ class DeepSeekNativeClient:
     """走 DeepSeek 的 Anthropic 兼容端点，让模型在服务端直接联网。"""
 
     MAX_CONTINUATIONS = 2
+    # The model's thinking counts against max_tokens. 2048 was routinely eaten
+    # by the reasoning blocks on hard prompts, leaving an empty visible answer;
+    # 8192 leaves room for both. If even that is consumed by thinking, the
+    # request is retried once with thinking disabled.
+    MAX_TOKENS = 8192
+    FALLBACK_MAX_TOKENS = 4096
 
     def __init__(self, config, web_search: bool | None = None):
         self.api_key = str(getattr(config, "api_key", "") or "").strip()
@@ -171,19 +178,24 @@ class DeepSeekNativeClient:
             raise ChatApiError("未配置 DeepSeek Key")
         system, conversation = _split_system(messages)
         continuations = 0
+        disable_thinking = False
+        produced_total = 0
         while True:
             payload = {
                 "model": self.model,
-                "max_tokens": 2048,
+                "max_tokens": self.FALLBACK_MAX_TOKENS if disable_thinking else self.MAX_TOKENS,
                 "stream": True,
                 "messages": conversation,
             }
             if system:
                 payload["system"] = system
+            if disable_thinking:
+                payload["thinking"] = {"type": "disabled"}
             if self.web_search:
                 payload["tools"] = [SEARCH_TOOL]
             blocks: dict[int, dict] = {}
             stop_reason = None
+            produced_here = 0
             for event in self._events(payload):
                 kind = event.get("type")
                 if kind == "content_block_start":
@@ -200,6 +212,7 @@ class DeepSeekNativeClient:
                         text = str(delta.get("text") or "")
                         if text:
                             block["text"] = str(block.get("text") or "") + text
+                            produced_here += len(text)
                             yield text
                     elif delta_type == "input_json_delta":
                         block["input_json"] = str(block.get("input_json") or "") + str(delta.get("partial_json") or "")
@@ -207,13 +220,27 @@ class DeepSeekNativeClient:
                         block["thinking"] = str(block.get("thinking") or "") + str(delta.get("thinking") or "")
                 elif kind == "message_delta":
                     stop_reason = (event.get("delta") or {}).get("stop_reason") or stop_reason
+                elif kind == "error":
+                    error = event.get("error") or {}
+                    message = error.get("message") if isinstance(error, dict) else ""
+                    raise ChatApiError(f"API 错误：{message or '模型返回了错误事件'}")
                 elif kind == "message_stop":
                     break
+            produced_total += produced_here
+            if stop_reason == "max_tokens" and produced_here == 0 and not disable_thinking:
+                # The whole output budget went into thinking, so there was no
+                # visible answer. Retry once with thinking disabled; that leaves
+                # the budget for the answer itself.
+                disable_thinking = True
+                log_line("模型思考用完了输出预算，改为关闭思考重试一次。")
+                continue
             if stop_reason == "pause_turn" and blocks and continuations < self.MAX_CONTINUATIONS:
                 # 服务端一轮没做完：把 assistant 的全部块原样接回去继续。
                 continuations += 1
                 conversation = conversation + [{"role": "assistant", "content": _finalize_blocks(blocks)}]
                 continue
+            if produced_total == 0:
+                raise ChatApiError("模型只返回了思考过程，没有生成回答。请重试一次，或把问题拆小一点。")
             return
 
     def _events(self, payload: dict):
