@@ -4,6 +4,7 @@ import base64
 import ctypes
 import sys
 import threading
+import time
 from datetime import datetime
 
 from PySide6.QtCore import QBuffer, QEvent, QIODevice, QPoint, QRectF, Qt, QTimer, Signal, QObject
@@ -398,6 +399,9 @@ class SpeechBubble(QWidget):
     REVEAL_INTERVAL_MS = 24
     FRACTION_PER_TICK = 0.34
     MAX_CHARS_PER_TICK = 240
+    THINK_WIDTH = 336
+    THINK_HEIGHT = 210
+    THINKING_LIMIT = 30_000
 
     escape_pressed = Signal()
 
@@ -418,21 +422,106 @@ class SpeechBubble(QWidget):
         # Answers arrive as Markdown; render it, with modest heading sizes so a
         # "## 标题" does not dominate the little bubble.
         self.text.document().setDefaultStyleSheet("h1{font-size:16px;}h2,h3,h4{font-size:14px;}")
+        # Thinking view: the header stays put while only the grey text scrolls.
+        self.thinking_header = QLabel("正在思考…", self)
+        self.thinking_header.setStyleSheet(
+            "QLabel{color:#5d7690;background:transparent;font-size:12px;font-weight:600;"
+            "padding-bottom:4px;border-bottom:1px solid #e2eef5;}")
+        self.thinking_header.hide()
+        self.thinking_text = BubbleTextEdit(self)
+        self.thinking_text.setReadOnly(True); self.thinking_text.setFrameStyle(0)
+        self.thinking_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.thinking_text.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.thinking_text.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.thinking_text.setStyleSheet(
+            "QTextEdit{background:transparent;color:#7b8794;border:none;font-size:12px;}"
+            "QScrollBar:vertical{width:6px;background:transparent;margin:3px 1px 3px 0;}"
+            "QScrollBar::handle:vertical{background:#c9d6e0;border-radius:3px;min-height:18px;}"
+            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0px;}")
+        self.thinking_text.hide()
+        self.thinking_text.document().setDocumentMargin(2)
+        self.thinking_mode = False
+        self._thinking_pending = ""
+        self._thinking_started = 0.0
+        self.thinking_timer = QTimer(self); self.thinking_timer.setInterval(1000)
+        self.thinking_timer.timeout.connect(self._tick_thinking)
+        self.thinking_flush = QTimer(self); self.thinking_flush.setInterval(60)
+        self.thinking_flush.timeout.connect(self._flush_thinking)
         self.reveal_timer = QTimer(self); self.reveal_timer.setInterval(self.REVEAL_INTERVAL_MS); self.reveal_timer.timeout.connect(self._drain)
         self.setFixedSize(148, 70)
 
     def begin(self, anchor: QPoint):
+        self._end_thinking()
         self.anchor = QPoint(anchor); self.pending = ""; self.full_text = ""; self.text.clear()
+        self.text.show()
         self._resize_and_anchor(); self.show(); self.raise_()
 
     def enqueue(self, chunk: str):
+        if self.thinking_mode:
+            self._end_thinking()
         self.pending += chunk
         if not self.reveal_timer.isActive():
             self.reveal_timer.start()
 
+    def start_thinking(self):
+        """Replace the placeholder with a live thinking panel."""
+        self._end_thinking()
+        self.thinking_mode = True
+        self._thinking_pending = ""
+        self._thinking_started = time.monotonic()
+        self.thinking_text.clear()
+        self.thinking_header.setText("正在思考（0s）")
+        self.text.hide(); self.thinking_header.show(); self.thinking_text.show()
+        self._layout_thinking(); self.show(); self.raise_()
+        self.thinking_timer.start()
+
+    def thinking_chunk(self, text: str):
+        if not self.thinking_mode or not text:
+            return
+        self._thinking_pending += text
+        if not self.thinking_flush.isActive():
+            self.thinking_flush.start()
+
+    def stop_thinking(self):
+        self._end_thinking()
+
+    def _tick_thinking(self):
+        if not self.thinking_mode:
+            return
+        seconds = max(1, int(time.monotonic() - self._thinking_started))
+        self.thinking_header.setText(f"正在思考（{seconds}s）")
+
+    def _flush_thinking(self):
+        if not self._thinking_pending:
+            self.thinking_flush.stop()
+            return
+        chunk = self._thinking_pending; self._thinking_pending = ""
+        cursor = self.thinking_text.textCursor(); cursor.movePosition(QTextCursor.End)
+        cursor.insertText(chunk)
+        # A very long reasoning stream must not grow the widget/undo stack forever.
+        document = self.thinking_text.document()
+        if document.characterCount() > self.THINKING_LIMIT:
+            trim = QTextCursor(document); trim.setPosition(0)
+            trim.setPosition(document.characterCount() - self.THINKING_LIMIT, QTextCursor.KeepAnchor)
+            trim.removeSelectedText()
+        cursor = self.thinking_text.textCursor(); cursor.movePosition(QTextCursor.End)
+        self.thinking_text.setTextCursor(cursor)
+        self.thinking_text.ensureCursorVisible()
+        bar = self.thinking_text.verticalScrollBar(); bar.setValue(bar.maximum())
+
+    def _end_thinking(self):
+        if not self.thinking_mode:
+            return
+        self.thinking_mode = False
+        self.thinking_timer.stop(); self.thinking_flush.stop()
+        self._thinking_pending = ""
+        self.thinking_text.clear(); self.thinking_text.hide()
+        self.thinking_header.hide(); self.text.show()
+
     def show_error(self, message: str):
+        self._end_thinking()
         self.pending = ""; self.full_text = message; self.text.setPlainText(message)
-        self._resize_and_anchor(); self.show()
+        self.text.show(); self._resize_and_anchor(); self.show()
 
     def finalize(self):
         """Keep the completed reply in the scrollable text area."""
@@ -497,6 +586,9 @@ class SpeechBubble(QWidget):
         self.move(self.x() + dx, self.y() + dy)
 
     def _resize_and_anchor(self):
+        if self.thinking_mode:
+            self._layout_thinking()
+            return
         metrics = QFontMetrics(self.text.font())
         single_width = metrics.horizontalAdvance(self.full_text.replace("\n", " ")) + 42
         width = max(148, min(336, single_width))
@@ -507,6 +599,17 @@ class SpeechBubble(QWidget):
         height = max(70, min(190, text_bounds.height() + 48))
         self.setFixedSize(width, height)
         self.text.setGeometry(13, 9, width - 26, height - 25)
+        self._place(width, height)
+
+    def _layout_thinking(self):
+        """Fixed-size thinking panel: header on top, scrolling grey text below."""
+        width, height = self.THINK_WIDTH, self.THINK_HEIGHT
+        self.setFixedSize(width, height)
+        self.thinking_header.setGeometry(13, 7, width - 26, 25)
+        self.thinking_text.setGeometry(13, 36, width - 26, height - 53)
+        self._place(width, height)
+
+    def _place(self, width: int, height: int):
         screen = QGuiApplication.screenAt(self.anchor) or QGuiApplication.primaryScreen()
         geometry = screen.availableGeometry()
         available = Rect(geometry.x(), geometry.y(), geometry.width(), geometry.height())
@@ -540,6 +643,7 @@ def _with_current_time_note(messages: list[dict]) -> list[dict]:
 
 class ChatRunner(QObject):
     chunk = Signal(str)
+    thinking = Signal(str)
     finished = Signal(str)
     failed = Signal(str)
 
@@ -588,7 +692,8 @@ class ChatRunner(QObject):
                 native = DeepSeekNativeClient(self.config)
             if native is not None:
                 try:
-                    for chunk in native.stream(_attach_images(messages, self.images, "anthropic")):
+                    for chunk in native.stream(_attach_images(messages, self.images, "anthropic"),
+                                               on_thinking=self.thinking.emit):
                         if self.cancelled:
                             return
                         safe = redactor.feed(chunk)

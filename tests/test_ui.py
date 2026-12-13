@@ -533,6 +533,43 @@ class UiTests(unittest.TestCase):
         self.assertIn("第一条", rendered)
         bubble.close()
 
+    def test_thinking_panel_is_fixed_grey_and_clears_for_the_answer(self):
+        from PySide6.QtCore import QPoint
+        bubble = SpeechBubble(); bubble.begin(QPoint(500, 400)); bubble.start_thinking()
+        self.assertTrue(bubble.thinking_mode)
+        self.assertTrue(bubble.thinking_header.isVisible())
+        fixed = bubble.size()
+        bubble.thinking_chunk("思考内容" * 200)
+        bubble._flush_thinking(); app.processEvents()
+        self.assertEqual(bubble.size(), fixed)  # the box must not grow while thinking
+        self.assertIn("思考内容", bubble.thinking_text.toPlainText())
+        bubble._tick_thinking()
+        self.assertIn("s）", bubble.thinking_header.text())
+        bubble.enqueue("正式回答")
+        for _ in range(60):
+            if not bubble.pending:
+                break
+            bubble._drain()
+        self.assertFalse(bubble.thinking_mode)
+        self.assertIn("正式回答", bubble.text.toPlainText())
+        self.assertNotIn("思考内容", bubble.text.toPlainText())
+        bubble.close()
+
+    def test_runner_forwards_native_thinking_without_mixing_it_into_the_answer(self):
+        class FakeNative:
+            def stream(self, messages, on_thinking=None):
+                if on_thinking:
+                    on_thinking("内部推理")
+                yield "回答正文"
+
+        runner = ChatRunner(ChatConfig("https://api.deepseek.com/v1", "deepseek-flash", "key"),
+                            [{"role": "user", "content": "hi"}], native_client=FakeNative())
+        thoughts = []; answers = []
+        runner.thinking.connect(thoughts.append); runner.finished.connect(answers.append)
+        runner._run()
+        self.assertEqual(thoughts, ["内部推理"])
+        self.assertEqual(answers, ["回答正文"])
+
     def test_answer_can_be_selected_and_copied_with_ctrl_c(self):
         from PySide6.QtCore import QPoint, Qt
         from PySide6.QtGui import QGuiApplication
@@ -624,7 +661,7 @@ class UiTests(unittest.TestCase):
         captured = {}
 
         class FakeNative:
-            def stream(self, messages):
+            def stream(self, messages, on_thinking=None):
                 captured["messages"] = messages
                 yield "蓝色"
 
@@ -646,7 +683,7 @@ class UiTests(unittest.TestCase):
         from core.chat import ChatApiError as Err
 
         class FailingNative:
-            def stream(self, messages):
+            def stream(self, messages, on_thinking=None):
                 raise Err("API 请求失败（HTTP 500）")
                 yield  # pragma: no cover
 
@@ -688,7 +725,7 @@ class UiTests(unittest.TestCase):
         captured = {}
 
         class Native:
-            def stream(self, messages):
+            def stream(self, messages, on_thinking=None):
                 captured["messages"] = messages
                 yield "页面讲的是示例域名"
 

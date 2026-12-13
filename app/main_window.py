@@ -465,12 +465,18 @@ class PetWindow(QWidget):
         history_text = text if not images else (text + "（含图片）" if text else "[图片]")
         self.chat_memory.append("user", history_text)
         self.chat_received = False; self.chat_input.set_busy(True)
-        self.bubble.begin(self._bubble_anchor()); self.bubble.show_error("想一想...")
+        self.bubble.begin(self._bubble_anchor()); self.bubble.start_thinking()
         runner = ChatRunner(self.chat_config, messages, images=images); self.chat_runner = runner
         runner.chunk.connect(lambda chunk, current=runner: self._chat_chunk(current, chunk))
+        runner.thinking.connect(lambda text, current=runner: self._chat_thinking(current, text))
         runner.finished.connect(lambda answer, current=runner: self._chat_finished(current, answer))
         runner.failed.connect(lambda message, current=runner: self._chat_failed(current, message))
         runner.start()
+
+    def _chat_thinking(self, runner: ChatRunner, text: str):
+        if runner is not self.chat_runner or not self.chat_active:
+            return
+        self.bubble.thinking_chunk(text)
 
     def _chat_chunk(self, runner: ChatRunner, chunk: str):
         if runner is not self.chat_runner or not self.chat_active:
@@ -511,7 +517,7 @@ class PetWindow(QWidget):
         self.chat_active = False
         if self.chat_runner is not None:
             self.chat_runner.cancel(); self.chat_runner = None
-        self.chat_input.hide(); self.chat_input.set_busy(False); self.bubble.hide(); self.bubble.reveal_timer.stop()
+        self.chat_input.hide(); self.chat_input.set_busy(False); self.bubble.stop_thinking(); self.bubble.hide(); self.bubble.reveal_timer.stop()
         self.character.force_state("idle")
 
     def _bubble_escape(self):

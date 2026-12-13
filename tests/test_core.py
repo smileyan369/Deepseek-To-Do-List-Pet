@@ -646,6 +646,24 @@ class NativeSearchTests(unittest.TestCase):
                 [{"role": "user", "content": "hi"}]))
         self.assertEqual(chunks, ["今天", "不错"])
 
+    def test_thinking_deltas_are_forwarded_to_the_bubble_callback(self):
+        events = [
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "thinking_delta", "thinking": "先想"}},
+            _text_start(1),
+            {"type": "content_block_delta", "index": 1,
+             "delta": {"type": "text_delta", "text": "再答"}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"},
+        ]
+        seen = []
+        with patch("core.native_chat.urlopen", return_value=_FakeResponse(_sse(*events))):
+            chunks = list(DeepSeekNativeClient(self._config()).stream(
+                [{"role": "user", "content": "hi"}], on_thinking=seen.append))
+        self.assertEqual(seen, ["先想"])
+        self.assertEqual(chunks, ["再答"])
+
     def test_system_moves_to_top_level_and_tools_follow_the_toggle(self):
         events = [_text_start(0),
                   {"type": "content_block_delta", "index": 0,

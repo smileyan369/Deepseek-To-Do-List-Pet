@@ -172,8 +172,12 @@ class DeepSeekNativeClient:
         origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://api.deepseek.com"
         self.endpoint = origin + "/anthropic/v1/messages"
 
-    def stream(self, messages: list[dict]):
-        """Yield 可见文本增量；思考与工具块只用来驱动「想一想…」。"""
+    def stream(self, messages: list[dict], on_thinking=None):
+        """Yield 可见文本增量；思考与工具块只用来驱动「想一想…」。
+
+        `on_thinking` receives each reasoning delta as it arrives, so the bubble
+        can show the live chain of thought without mixing it into the answer.
+        """
         if not self.api_key:
             raise ChatApiError("未配置 DeepSeek Key")
         system, conversation = _split_system(messages)
@@ -217,7 +221,10 @@ class DeepSeekNativeClient:
                     elif delta_type == "input_json_delta":
                         block["input_json"] = str(block.get("input_json") or "") + str(delta.get("partial_json") or "")
                     elif delta_type == "thinking_delta":
-                        block["thinking"] = str(block.get("thinking") or "") + str(delta.get("thinking") or "")
+                        thinking = str(delta.get("thinking") or "")
+                        block["thinking"] = str(block.get("thinking") or "") + thinking
+                        if thinking and on_thinking is not None:
+                            on_thinking(thinking)
                 elif kind == "message_delta":
                     stop_reason = (event.get("delta") or {}).get("stop_reason") or stop_reason
                 elif kind == "error":
