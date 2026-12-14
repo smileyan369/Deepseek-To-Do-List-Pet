@@ -481,8 +481,10 @@ class PetWindow(QWidget):
     def _chat_chunk(self, runner: ChatRunner, chunk: str):
         if runner is not self.chat_runner or not self.chat_active:
             return
-        if not self.chat_received:
-            self.chat_received = True; self.bubble.begin(self._bubble_anchor())
+        # No reset here: send_chat() already cleared the bubble for this turn, and
+        # enqueue() is what switches the panel from thinking to the answer. A second
+        # begin() would only clear an empty buffer and made the order hard to read.
+        self.chat_received = True
         self.bubble.enqueue(chunk)
 
     def _chat_finished(self, runner: ChatRunner, answer: str):
