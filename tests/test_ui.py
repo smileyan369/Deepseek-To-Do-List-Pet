@@ -505,7 +505,7 @@ class UiTests(unittest.TestCase):
         runner.finished.connect(completed.append); runner.failed.connect(failures.append)
         runner._run()
         self.assertEqual(completed, ["离线回答"]); self.assertEqual(failures, [])
-        fallback = client.messages[-2]["content"]
+        fallback = client.messages[-1]["content"]
         self.assertIn("联网搜索失败", fallback)
         self.assertIn("不要编造搜索结果", fallback)
 
@@ -569,6 +569,26 @@ class UiTests(unittest.TestCase):
         runner._run()
         self.assertEqual(thoughts, ["内部推理"])
         self.assertEqual(answers, ["回答正文"])
+
+    def test_per_turn_text_rides_in_the_tail_so_the_system_prompt_stays_cached(self):
+        from app.chat_views import _fold_dynamic_system, _with_current_time_note
+        messages = [
+            {"role": "system", "content": "固定的系统提示"},
+            {"role": "system", "content": "较早聊天片段（每轮都变）"},
+            {"role": "user", "content": "旧问题"},
+            {"role": "assistant", "content": "旧回答"},
+            {"role": "user", "content": "新问题"},
+        ]
+        folded = _fold_dynamic_system(messages)
+        self.assertEqual(folded[0], {"role": "system", "content": "固定的系统提示"})
+        self.assertEqual([item["role"] for item in folded[1:]], ["user", "assistant", "user"])
+        self.assertIn("较早聊天片段", folded[-1]["content"])
+        self.assertTrue(folded[-1]["content"].startswith("新问题"))
+
+        noted = _with_current_time_note(messages)
+        self.assertEqual(noted[0]["content"], "固定的系统提示")  # never touches the prefix
+        self.assertIn("【当前时间】", noted[-1]["content"])
+        self.assertEqual(messages[0]["content"], "固定的系统提示")  # caller's list untouched
 
     def test_answer_can_be_selected_and_copied_with_ctrl_c(self):
         from PySide6.QtCore import QPoint, Qt
@@ -677,7 +697,7 @@ class UiTests(unittest.TestCase):
         last = captured["messages"][-1]
         self.assertEqual(last["role"], "user")
         self.assertEqual(last["content"][0]["type"], "image")
-        self.assertEqual(last["content"][-1]["text"], "这是什么颜色")
+        self.assertTrue(last["content"][-1]["text"].startswith("这是什么颜色"))
 
     def test_deepseek_fallback_uses_official_search_not_free_sources(self):
         from core.chat import ChatApiError as Err
@@ -719,7 +739,7 @@ class UiTests(unittest.TestCase):
         self.assertEqual(answers, ["官方搜索后的回答"])
         self.assertEqual(failures, [])
         self.assertFalse(free.called)
-        self.assertIn("官方摘要", client.messages[-2]["content"])
+        self.assertIn("官方摘要", client.messages[-1]["content"])
 
     def test_urls_in_the_message_are_fetched_with_the_official_tool(self):
         captured = {}

@@ -624,6 +624,57 @@ class SpeechBubble(QWidget):
         painter.drawEllipse(QRectF(9, self.height() - 13, 9, 7))
 
 
+def _append_to_last_user(messages: list[dict], text: str) -> list[dict]:
+    """Attach per-turn text to the last user turn instead of the system prompt.
+
+    Anything dynamic in the system prompt invalidates the server-side prompt
+    cache for the whole conversation prefix: every earlier turn is re-billed as
+    a cache miss (2 元/1M) instead of a cache hit (0.04 元/1M). Keeping the
+    system prompt byte-identical between turns is what makes the discount apply,
+    so new material rides at the tail where only it is new.
+    """
+    if not text:
+        return messages
+    copied = [dict(item) for item in messages]
+    for item in reversed(copied):
+        if item.get("role") != "user":
+            continue
+        content = item.get("content")
+        if isinstance(content, list):
+            item["content"] = list(content) + [{"type": "text", "text": text}]
+        else:
+            item["content"] = str(content or "") + text
+        return copied
+    copied.append({"role": "user", "content": text})
+    return copied
+
+
+def _fold_dynamic_system(messages: list[dict]) -> list[dict]:
+    """Move every system message after the first one into the last user turn.
+
+    The first system message is the constant house prompt; the rest (related
+    earlier excerpts, search results, fetched pages) change every turn and would
+    otherwise sit in the cached prefix and break it.
+    """
+    tail: list[str] = []
+    kept: list[dict] = []
+    seen_first_system = False
+    for item in messages:
+        if item.get("role") == "system":
+            if not seen_first_system:
+                seen_first_system = True
+                kept.append(item)
+                continue
+            content = str(item.get("content") or "")
+            if content:
+                tail.append(content)
+            continue
+        kept.append(item)
+    if not tail:
+        return messages
+    return _append_to_last_user(kept, "\n\n".join(tail))
+
+
 def _with_current_time_note(messages: list[dict]) -> list[dict]:
     """Every request carries today's date and the house rules for fresh facts."""
     now = datetime.now().astimezone()
@@ -633,12 +684,7 @@ def _with_current_time_note(messages: list[dict]) -> list[dict]:
         "回答中不要输出任何网址、域名、Markdown 链接或引用编号，直接给出结论。"
         "可以用简洁的 Markdown（加粗、短列表，会被正常渲染显示），但不要用表格。"
     )
-    copied = [dict(item) for item in messages]
-    if copied and copied[0].get("role") == "system":
-        copied[0]["content"] = str(copied[0]["content"]) + note
-    else:
-        copied.insert(0, {"role": "system", "content": note.strip()})
-    return copied
+    return _append_to_last_user(messages, note)
 
 
 class ChatRunner(QObject):
@@ -665,7 +711,8 @@ class ChatRunner(QObject):
             query = next((item.get("content", "") for item in reversed(messages) if item.get("role") == "user"), "")
             if is_current_time_query(query):
                 now = datetime.now().astimezone().strftime("%Y年%m月%d日 %H:%M（本机本地时间）")
-                messages = messages[:-1] + [{"role": "system", "content": f"当前本机时间是：{now}。请直接用这个时间回答，不要联网搜索。"}, messages[-1]]
+                messages = _append_to_last_user(
+                    messages, f"\n\n【本机时间】{now}。请直接用这个时间回答，不要联网搜索。")
             if (self.config.web_search and self.config.api_key.strip()
                     and is_deepseek_endpoint(self.config.base_url)):
                 # The user pasted a link: read it with DeepSeek's official fetch
@@ -683,7 +730,10 @@ class ChatRunner(QObject):
                         log_line(f"官方网页抓取失败：{exc}")
                     context = fetched_pages_context(pages)
                     if context:
-                        messages = messages[:-1] + [{"role": "system", "content": context}, messages[-1]]
+                        messages = _append_to_last_user(messages, "\n\n" + context)
+            # Everything that changes per turn now rides in the tail, so the
+            # system prompt stays byte-identical and the prompt cache can hit.
+            messages = _fold_dynamic_system(messages)
             redactor = UrlRedactor()
             native = self.native_client
             if native is None and is_deepseek_endpoint(self.config.base_url) and self.config.model.strip():
@@ -722,7 +772,7 @@ class ChatRunner(QObject):
                             messages = add_web_search_context(messages, query, self.search_client)
                         except ChatApiError as exc:
                             messages = add_search_failure_context(messages, str(exc))
-                for chunk in self.client.stream(self.config, _attach_images(messages, self.images, "openai")):
+                for chunk in self.client.stream(self.config, _attach_images(_fold_dynamic_system(messages), self.images, "openai")):
                     if self.cancelled:
                         return
                     safe = redactor.feed(chunk)
