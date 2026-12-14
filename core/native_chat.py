@@ -27,11 +27,7 @@ from .diagnostics import log_line
 from .runtime_guard import removed_runtime_hint, was_runtime_removed
 
 
-# One search is enough for most questions, and every extra search pours whole
-# pages into the context that is billed as input tokens: three searches turned a
-# trivial question into a six-figure token bill. The model still decides whether
-# to search at all; this only caps how many rounds it may run.
-SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 1}
+SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
 
 _URL_STARTS = ("http://", "https://", "www.")
 _PARTIAL_MARKERS = ("http://", "https://", "www.", "](")
@@ -204,19 +200,11 @@ class DeepSeekNativeClient:
             blocks: dict[int, dict] = {}
             stop_reason = None
             produced_here = 0
-            usage_input = usage_cache_read = usage_output = 0
-            search_uses = 0
             for event in self._events(payload):
                 kind = event.get("type")
-                if kind == "message_start":
-                    usage = (event.get("message") or {}).get("usage") or {}
-                    usage_input = int(usage.get("input_tokens") or usage_input)
-                    usage_cache_read = int(usage.get("cache_read_input_tokens") or usage_cache_read)
-                elif kind == "content_block_start":
+                if kind == "content_block_start":
                     index = int(event.get("index") or 0)
                     blocks[index] = dict(event.get("content_block") or {"type": "text"})
-                    if blocks[index].get("type") == "server_tool_use":
-                        search_uses += 1
                 elif kind == "content_block_delta":
                     index = int(event.get("index") or 0)
                     delta = event.get("delta") or {}
@@ -239,7 +227,6 @@ class DeepSeekNativeClient:
                             on_thinking(thinking)
                 elif kind == "message_delta":
                     stop_reason = (event.get("delta") or {}).get("stop_reason") or stop_reason
-                    usage_output = int((event.get("usage") or {}).get("output_tokens") or usage_output)
                 elif kind == "error":
                     error = event.get("error") or {}
                     message = error.get("message") if isinstance(error, dict) else ""
@@ -247,13 +234,6 @@ class DeepSeekNativeClient:
                 elif kind == "message_stop":
                     break
             produced_total += produced_here
-            # Log the real cost breakdown: a turn that looks cheap can still be
-            # expensive when the cache misses or the server ran several searches.
-            log_line(
-                f"原生聊天用量：输入 {usage_input}（缓存命中 {usage_cache_read}，未命中 "
-                f"{max(0, usage_input - usage_cache_read)}）输出 {usage_output}"
-                f"，服务端搜索 {search_uses} 次"
-                + ("，思考吃满预算后重试" if disable_thinking else ""))
             if stop_reason == "max_tokens" and produced_here == 0 and not disable_thinking:
                 # The whole output budget went into thinking, so there was no
                 # visible answer. Retry once with thinking disabled; that leaves
@@ -311,12 +291,6 @@ class DeepSeekNativeClient:
                 detail = exc.read().decode("utf-8", errors="replace")[:500]
             except OSError:
                 detail = ""
-            if exc.code == 402:
-                # Say it plainly: the chat cannot work again until they top up.
-                raise ChatApiError(
-                    "DeepSeek 账户余额不足，聊天已暂停。"
-                    "到 platform.deepseek.com 充值后就能继续；"
-                    "如果不想花太多，可在「配置聊天 API」里关掉联网搜索。") from exc
             raise ChatApiError(f"API 请求失败（HTTP {exc.code}）{': ' + detail if detail else ''}") from exc
         except (URLError, TimeoutError, OSError) as exc:
             raise ChatApiError(f"无法连接聊天 API：{removed_runtime_hint() if was_runtime_removed(exc) else exc}") from exc

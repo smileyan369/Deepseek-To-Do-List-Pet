@@ -771,15 +771,6 @@ class NativeSearchTests(unittest.TestCase):
                 list(DeepSeekNativeClient(self._config()).stream([{"role": "user", "content": "hi"}]))
         self.assertIn("服务繁忙", str(raised.exception))
 
-    def test_insufficient_balance_says_what_to_do(self):
-        with patch("core.native_chat.urlopen",
-                   side_effect=HTTPError("u", 402, "Payment Required", {}, None)):
-            with self.assertRaises(ChatApiError) as raised:
-                list(DeepSeekNativeClient(self._config()).stream([{"role": "user", "content": "hi"}]))
-        message = str(raised.exception)
-        self.assertIn("余额不足", message)
-        self.assertIn("充值", message)
-
     def test_error_classification_and_endpoint_detection(self):
         self.assertFalse(is_transient_error(ChatApiError("API 请求失败（HTTP 401）: invalid key")))
         self.assertFalse(is_transient_error(ChatApiError("API 请求失败（HTTP 400）")))
